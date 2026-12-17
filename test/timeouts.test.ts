@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
-import { DB, type Db } from '../src/db/database.ts';
+import { createDb, DB, type Db } from '../src/db/database.ts';
 import {
   at,
   bet,
@@ -47,11 +47,29 @@ it('cancels a statement of the app that runs too long', async () => {
   await expect(sql`SELECT pg_sleep(3)`.execute(appDb)).rejects.toMatchObject({ code: '57014' }); // query_canceled
 });
 
-it('does not limit connections of the administrative commands', async () => {
+async function limits(of: Db) {
   const { rows } = await sql`
     SELECT current_setting('lock_timeout') AS lock, current_setting('statement_timeout') AS statement
-  `.execute(db);
-  expect(rows).toEqual([{ lock: '0', statement: '0' }]);
+  `.execute(of);
+  return rows[0];
+}
+
+it('does not limit connections of the administrative commands', async () => {
+  expect(await limits(db)).toEqual({ lock: '0', statement: '0' });
+});
+
+// `pg` prefers parameters of the URL, which are not validated: 0 there would switch the limits off.
+it('keeps the limits of the app if the database URL has its own', async () => {
+  const url = new URL(config.DATABASE_URL);
+  url.search = 'lock_timeout=0&statement_timeout=0&application_name=kept';
+  const appDb = createDb(url.href, { lock_timeout: 200, statement_timeout: 1_000 });
+  try {
+    expect(await limits(appDb)).toEqual({ lock: '200ms', statement: '1s' });
+    const { rows } = await sql`SELECT current_setting('application_name') AS name`.execute(appDb);
+    expect(rows).toEqual([{ name: 'kept' }]);
+  } finally {
+    await appDb.destroy();
+  }
 });
 
 // The real command, with the limits of the app in its environment as in `.env`.

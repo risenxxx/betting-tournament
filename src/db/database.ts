@@ -62,7 +62,10 @@ export interface TimeLimits {
 
 /** The app passes limits. Migrations and reconciliation pass none, because they may take long. */
 export function createDb(connectionString: string, limits?: TimeLimits): Db {
-  const pool = new Pool({ connectionString, max: 20, connectionTimeoutMillis: 5_000, ...limits });
+  const url = new URL(connectionString);
+  // `pg` prefers parameters of the URL to its options, so they could switch the validated limits off.
+  for (const name of Object.keys(limits ?? {})) url.searchParams.delete(name);
+  const pool = new Pool({ connectionString: url.href, max: 20, connectionTimeoutMillis: 5_000, ...limits });
   // Without a listener, a connection dropped while idle would crash the process.
   pool.on('error', console.error);
   return new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
