@@ -1,7 +1,7 @@
-import { sql } from 'kysely';
+import { type ControlledTransaction, sql } from 'kysely';
 import { expect, inject, vi } from 'vitest';
 import { type Config, Env } from '../../src/config.ts';
-import { createDb, type Db } from '../../src/db/database.ts';
+import { createDb, type Database, type Db } from '../../src/db/database.ts';
 import type { BetRollback, BetSettled } from '../../src/events.ts';
 
 export const config: Config = Env.parse({
@@ -47,6 +47,12 @@ export function rollback(overrides: Partial<BetRollback> = {}): BetRollback {
   return { betId: 'bet-1', rolledBackAt: at(60), ...overrides };
 }
 
+/** Every delivery order of the given events. */
+export function permutations<T>(items: T[]): T[][] {
+  if (items.length === 0) return [[]];
+  return items.flatMap((item, index) => permutations(items.toSpliced(index, 1)).map((rest) => [item].concat(rest)));
+}
+
 export function bet(db: Db, betId = 'bet-1') {
   return db.selectFrom('bets').selectAll().where('bet_id', '=', betId).executeTakeFirst();
 }
@@ -70,16 +76,43 @@ export async function waitForBlockedQueries(db: Db, count: number): Promise<void
   );
 }
 
+/** Waits until all operations are finished, then returns their results or throws the first error. */
+export async function finishAll<T>(operations: Promise<T>[]): Promise<T[]> {
+  await Promise.allSettled(operations);
+  return Promise.all(operations);
+}
+
 /**
- * Blocks all writes to `player_scores` while `work` runs, and always releases them, also if it fails.
- * Return pending writes inside an array: a bare promise would be awaited while the lock is still held.
+ * Runs `work` while another transaction holds the locks that `block` takes, and always releases them.
+ * Pass every operation that waits for them through `start`. All of them are finished when this returns or throws, so
+ * nothing runs into the next test, and an error of `work` is the one that is reported.
+ * Return pending operations inside an array: a bare promise would be awaited while the locks are still held.
  */
-export async function withScoresLocked<T>(db: Db, work: () => Promise<T>): Promise<T> {
+export async function whileBlocked<T>(
+  db: Db,
+  block: (blocker: ControlledTransaction<Database>) => Promise<unknown>,
+  work: (start: <R>(operation: Promise<R>) => Promise<R>, blocker: ControlledTransaction<Database>) => Promise<T>,
+): Promise<T> {
+  const started: Promise<unknown>[] = [];
   const blocker = await db.startTransaction().execute();
   try {
-    await sql`LOCK TABLE player_scores IN EXCLUSIVE MODE`.execute(blocker);
-    return await work();
+    await block(blocker);
+    return await work((operation) => {
+      operation.catch(() => {}); // it may fail before anyone awaits it
+      started.push(operation);
+      return operation;
+    }, blocker);
   } finally {
-    await blocker.rollback().execute();
+    // Nothing here may throw, or it would replace the error of `work`. A lost connection releases the locks too.
+    if (!blocker.isCommitted) await Promise.allSettled([blocker.rollback().execute()]);
+    await Promise.allSettled(started);
   }
+}
+
+/** Blocks all writes to `player_scores`, see `whileBlocked`. */
+export function withScoresLocked<T>(
+  db: Db,
+  work: (start: <R>(operation: Promise<R>) => Promise<R>) => Promise<T>,
+): Promise<T> {
+  return whileBlocked(db, (blocker) => sql`LOCK TABLE player_scores IN EXCLUSIVE MODE`.execute(blocker), work);
 }

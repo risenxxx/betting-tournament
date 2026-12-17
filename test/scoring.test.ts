@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { Env } from '../src/config.ts';
 import { BetRollback, BetSettled, RejectedEventError } from '../src/events.ts';
 import { findMismatches, rebuildScores } from '../src/scoring/reconcile.ts';
+import type { Db } from '../src/db/database.ts';
 import { ScoringService } from '../src/scoring/scoring.service.ts';
 import { claimDatabase } from '../src/scoring/tournament.ts';
 import {
@@ -10,11 +11,14 @@ import {
   bet,
   config,
   connect,
+  finishAll,
+  permutations,
   rollback,
   scores,
   settled,
   truncate,
   waitForBlockedQueries,
+  whileBlocked,
   withScoresLocked,
 } from './support/fixtures.ts';
 
@@ -27,6 +31,12 @@ afterAll(() => db.destroy());
 
 async function expectScore(total_usd: string, last_changed_at: string) {
   expect(await scores(db)).toEqual([{ player_id: 'alice', total_usd, last_changed_at: new Date(last_changed_at) }]);
+  expect(await findMismatches(db)).toEqual([]);
+}
+
+/** DECISIONS 11: a player without an active winning bet has no row, not a row with 0. */
+async function expectNoScore() {
+  expect(await scores(db)).toEqual([]);
   expect(await findMismatches(db)).toEqual([]);
 }
 
@@ -152,7 +162,7 @@ describe('rate changes between deliveries', () => {
       playerId: 'alice',
     });
     expect(await bet(db)).toMatchObject({ status: 'rolled_back', win_usd: '10.80', rolled_back_at: new Date(at(30)) });
-    await expectScore('10', at(30));
+    await expectScore('10', at(0));
   });
 
   it('completes a tombstone with the rate at processing time and keeps it afterwards', async () => {
@@ -164,7 +174,7 @@ describe('rate changes between deliveries', () => {
     });
     expect(await scoring.settle(settled({ currency: 'EUR' }))).toBe('duplicate');
     expect(await bet(db)).toMatchObject({ rate_applied: '2', win_usd: '20', rolled_back_at: new Date(at(30)) });
-    await expectScore('0', at(30));
+    await expectNoScore();
   });
 });
 
@@ -193,7 +203,57 @@ describe('rollback', () => {
 
     expect(await newRates.rollback(rollback())).toEqual({ outcome: 'applied', playerId: 'alice' });
     expect(await bet(db)).toMatchObject({ status: 'rolled_back', win_usd: '0.108', rolled_back_at: new Date(at(60)) });
-    await expectScore('10', at(60));
+    await expectScore('10', at(0));
+  });
+
+  // DECISIONS 11: a rolled back bet has no effect on the tie-break, as if it had never been placed.
+  it.each([
+    ['the latest win', 'late', at(20)],
+    ['an earlier win', 'middle', at(40)],
+  ])('sets the time to the latest remaining win after a rollback of %s', async (_, betId, changedAt) => {
+    await scoring.settle(settled({ betId: 'early' }));
+    await scoring.settle(settled({ betId: 'middle', settledAt: at(20) }));
+    await scoring.settle(settled({ betId: 'late', settledAt: at(40) }));
+    await scoring.settle(settled({ betId: 'lost', winAmount: '0', settledAt: at(50) }));
+    await scoring.rollback(rollback({ betId }));
+    await expectScore('20', changedAt);
+  });
+
+  it('removes the row with the last active win and starts again with the next one', async () => {
+    const bob = { player_id: 'bob', total_usd: '10', last_changed_at: new Date(at(0)) };
+    await scoring.settle(settled({ settledAt: at(40) }));
+    await scoring.settle(settled({ betId: 'lost', winAmount: '0', settledAt: at(50) }));
+    await scoring.settle(settled({ betId: 'other-player', playerId: 'bob' }));
+    await scoring.rollback(rollback());
+    expect(await scores(db)).toEqual([bob]);
+
+    // Without a row to update, an earlier rollback still changes the bet, and a lost bet can still be rolled back.
+    const applied = { outcome: 'applied', playerId: 'alice' };
+    expect(await scoring.rollback(rollback({ rolledBackAt: at(45) }))).toEqual(applied);
+    expect(await bet(db)).toMatchObject({ rolled_back_at: new Date(at(45)) });
+    expect(await scoring.rollback(rollback({ betId: 'lost' }))).toEqual(applied);
+    expect(await scores(db)).toEqual([bob]);
+    expect(await findMismatches(db)).toEqual([]);
+
+    await scoring.settle(settled({ betId: 'next', settledAt: at(20) }));
+    expect(await scores(db)).toEqual([{ player_id: 'alice', total_usd: '10', last_changed_at: new Date(at(20)) }, bob]);
+    expect(await findMismatches(db)).toEqual([]);
+  });
+
+  it.each([
+    ['next to another win', [settled({ betId: 'kept' })], () => expectScore('10', at(0))],
+    ['as the only win', [], expectNoScore],
+  ])('ends in the same state for every order of a bet and two rollbacks, %s', async (_, others, expectResult) => {
+    const events = [
+      ...[settled({ settledAt: at(40) }), ...others].map((event) => () => scoring.settle(event)),
+      ...[at(90), at(60)].map((rolledBackAt) => () => scoring.rollback(rollback({ rolledBackAt }))),
+    ];
+    for (const order of permutations(events)) {
+      await truncate(db);
+      for (const deliver of order) await deliver();
+      expect(await bet(db)).toMatchObject({ status: 'rolled_back', rolled_back_at: new Date(at(60)) });
+      await expectResult();
+    }
   });
 
   it('subtracts the points once, and the bet cannot be settled again', async () => {
@@ -209,7 +269,8 @@ describe('rollback', () => {
       playerId: 'alice',
     });
     expect(await scoring.settle(settled())).toBe('duplicate');
-    await expectScore('10', at(30));
+    expect(await bet(db)).toMatchObject({ rolled_back_at: new Date(at(30)) });
+    await expectScore('10', at(0));
   });
 
   it.each([
@@ -226,7 +287,7 @@ describe('rollback', () => {
 
     expect(results).toEqual(outcomes);
     expect(await bet(db)).toMatchObject({ status: 'rolled_back', rolled_back_at: new Date(at(60)) });
-    await expectScore('10', at(60));
+    await expectScore('10', at(0));
   });
 
   // The time of the player moves back only as far as the other bets allow.
@@ -256,13 +317,11 @@ describe('rollback', () => {
   });
 
   // The new time has to include a bet that was committed while the rollback waited for the score row.
-  it('does not lose a parallel bet when an earlier rollback moves the time back', async () => {
+  it('does not lose a parallel bet when a rollback moves the time back', async () => {
     await scoring.settle(settled({ betId: 'kept' }));
-    await scoring.settle(settled());
-    await scoring.rollback(rollback({ rolledBackAt: at(90) }));
+    await scoring.settle(settled({ settledAt: at(50) }));
     // Stands for a `settle` that has written both rows and has not committed yet.
-    const settling = await db.startTransaction().execute();
-    try {
+    const writeBoth = async (settling: Db) => {
       await settling
         .insertInto('bets')
         .values({
@@ -274,19 +333,19 @@ describe('rollback', () => {
           win_amount: '10',
           rate_applied: '1',
           win_usd: '10',
-          settled_at: at(80),
+          settled_at: at(40),
           payload_hash: 'parallel',
         })
         .execute();
-      await settling.updateTable('player_scores').set({ total_usd: '20' }).execute();
-      const rollingBack = scoring.rollback(rollback({ rolledBackAt: at(60) }));
+      await settling.updateTable('player_scores').set({ total_usd: '30' }).execute();
+    };
+    await whileBlocked(db, writeBoth, async (start, settling) => {
+      const rollingBack = start(scoring.rollback(rollback()));
       await waitForBlockedQueries(db, 1);
       await settling.commit().execute();
       expect(await rollingBack).toMatchObject({ outcome: 'applied' });
-    } finally {
-      if (!settling.isCommitted) await settling.rollback().execute();
-    }
-    await expectScore('20', at(80));
+    });
+    await expectScore('20', at(40));
   });
 
   it('does not touch the score for a lost bet', async () => {
@@ -301,8 +360,9 @@ describe('rollback', () => {
   it('converges when different rollbacks and the bet are processed in parallel', async () => {
     await scoring.settle(settled({ betId: 'kept' }));
     const rollbacks = [5, 90, 40, 70].map((second) => scoring.rollback(rollback({ rolledBackAt: at(second) })));
-    await Promise.all([...rollbacks, scoring.settle(settled())]);
-    await expectScore('10', at(5));
+    await finishAll<unknown>([...rollbacks, scoring.settle(settled())]);
+    expect(await bet(db)).toMatchObject({ status: 'rolled_back', rolled_back_at: new Date(at(5)) });
+    await expectScore('10', at(0));
   });
 
   // DECISIONS 7 and 11: equal instants are equal however they are written, and an equal rolledBackAt is a duplicate.
@@ -318,7 +378,7 @@ describe('rollback', () => {
       });
     }
     expect(await bet(db)).toEqual(before);
-    await expectScore('10', at(60));
+    await expectScore('10', at(0));
   });
 
   it('fails and changes nothing if the projection row is missing', async () => {
@@ -355,7 +415,7 @@ describe('rollback before settle', () => {
     await scoring.settle(settled());
     expect(await scoring.settle(settled())).toBe('duplicate');
     expect(await scoring.settle(settled({ winAmount: '99' }))).toBe('conflict');
-    await expectScore('0', at(60));
+    await expectNoScore();
   });
 
   it('keeps the tombstone when the settled bet is outside the window', async () => {
@@ -368,58 +428,66 @@ describe('rollback before settle', () => {
 describe('concurrency', () => {
   it('does not lose a rollback that arrives while its bet is being settled', async () => {
     // Hold the settle transaction open between its writes to `bets` and `player_scores`.
-    const [settling, rollingBack] = await withScoresLocked(db, async () => {
-      const first = scoring.settle(settled());
+    const [settling, rollingBack] = await withScoresLocked(db, async (start) => {
+      const first = start(scoring.settle(settled()));
       await waitForBlockedQueries(db, 1);
-      const second = scoring.rollback(rollback());
+      const second = start(scoring.rollback(rollback()));
       await waitForBlockedQueries(db, 2);
       return [first, second] as const;
     });
 
     expect(await settling).toBe('applied');
     expect(await rollingBack).toEqual({ outcome: 'applied', playerId: 'alice' });
-    await expectScore('0', at(60));
+    await expectNoScore();
   });
 
-  // DECISIONS 11 and 12: an earlier rollback recomputes the time from `bets`. Whatever waits for the same score
-  // before or after it, the time must be the one that `bets` gives in the end, without a deadlock.
-  const earlier = () => scoring.rollback(rollback({ rolledBackAt: at(60) }));
-  const earlierOther = () => scoring.rollback(rollback({ betId: 'other', rolledBackAt: at(50) }));
-  const firstRollback = () => scoring.rollback(rollback({ betId: 'undone', rolledBackAt: at(70) }));
-  const newBet = () => scoring.settle(settled({ betId: 'new', settledAt: at(80) }));
+  // DECISIONS 11 and 12: a rollback takes the time from the remaining bets or removes the row. Whatever waits for the
+  // same score before or after it, the row must be the one that `bets` gives in the end, without a deadlock.
+  const undoA = () => scoring.rollback(rollback({ betId: 'a' }));
+  const undoB = () => scoring.rollback(rollback({ betId: 'b' }));
+  const newBet = () => scoring.settle(settled({ betId: 'new', settledAt: at(20) }));
   const rebuild = () => rebuildScores(db);
+  const kept = settled({ betId: 'kept', settledAt: at(10) });
+  const a = settled({ betId: 'a', settledAt: at(30) });
+  const b = settled({ betId: 'b', settledAt: at(40) });
+  const onlyKept = [{ player_id: 'alice', total_usd: '10', last_changed_at: new Date(at(10)) }];
+  const keptAndNew = [{ player_id: 'alice', total_usd: '20', last_changed_at: new Date(at(20)) }];
+  const onlyNew = [{ player_id: 'alice', total_usd: '10', last_changed_at: new Date(at(20)) }];
   it.each([
-    ['a rebuild, then an earlier rollback', [rebuild, earlier, earlierOther], '20', at(60)],
-    ['an earlier rollback, then a rebuild', [earlier, rebuild, earlierOther], '20', at(60)],
-    ['two earlier rollbacks of different bets', [earlierOther, earlier], '20', at(60)],
-    ['earlier rollbacks, then a new bet', [earlier, earlierOther, newBet], '30', at(80)],
-    ['earlier rollbacks, then the first rollback of a bet', [earlier, earlierOther, firstRollback], '10', at(70)],
-  ])('ends with the right time after %s', async (_, work, total, changedAt) => {
-    for (const betId of ['kept', 'undone', 'bet-1', 'other']) await scoring.settle(settled({ betId }));
-    await scoring.rollback(rollback({ rolledBackAt: at(90) }));
-    await scoring.rollback(rollback({ betId: 'other', rolledBackAt: at(95) }));
+    ['a rebuild, then two rollbacks', [kept, a, b], [rebuild, undoB, undoA], onlyKept],
+    ['a rollback, a rebuild, then a rollback', [kept, a, b], [undoB, rebuild, undoA], onlyKept],
+    ['two rollbacks, then a new bet', [kept, a, b], [undoB, undoA, newBet], keptAndNew],
+    ['a new bet, then two rollbacks', [kept, a, b], [newBet, undoB, undoA], keptAndNew],
+    ['rollbacks of the last two bets', [a, b], [undoA, undoB], []],
+    ['a rollback of the last bet, then a new bet', [a], [undoA, newBet], onlyNew],
+    ['a new bet, then a rollback of the last other bet', [a], [newBet, undoA], onlyNew],
+    ['a rebuild, then a rollback of the last bet', [a], [rebuild, undoA], []],
+    ['a rollback of the last bet, then a rebuild', [a], [undoA, rebuild], []],
+    ['a rollback of the last bet, a rebuild, then a new bet', [a], [undoA, rebuild, newBet], onlyNew],
+    ['a new bet, a rebuild, then a rollback of the last other bet', [a], [newBet, rebuild, undoA], onlyNew],
+  ])('ends with the right score after %s', async (_, bets, work, expected) => {
+    for (const event of bets) await scoring.settle(event);
 
     // A row lock and not a table lock: the first rollback already has its table lock when the rebuild asks for one.
-    const blocker = await db.startTransaction().execute();
-    const pending: Promise<unknown>[] = [];
-    try {
-      await blocker.selectFrom('player_scores').select('player_id').forUpdate().execute();
-      for (const start of work) {
-        pending.push(start());
-        await waitForBlockedQueries(db, pending.length);
+    const lockRow = (blocker: Db) => blocker.selectFrom('player_scores').select('player_id').forUpdate().execute();
+    const pending = await whileBlocked(db, lockRow, async (start) => {
+      const operations: Promise<unknown>[] = [];
+      for (const operation of work) {
+        operations.push(start<unknown>(operation()));
+        await waitForBlockedQueries(db, operations.length);
       }
-    } finally {
-      await blocker.rollback().execute();
-    }
-    await Promise.all(pending);
-    await expectScore(total, changedAt);
+      return operations;
+    });
+    await finishAll(pending);
+    expect(await scores(db)).toEqual(expected);
+    expect(await findMismatches(db)).toEqual([]);
   });
 
   it('counts parallel copies once and parallel bets all', async () => {
-    const copies = await Promise.all(Array.from({ length: 10 }, () => scoring.settle(settled())));
+    const copies = await finishAll(Array.from({ length: 10 }, () => scoring.settle(settled())));
     expect(copies.filter((outcome) => outcome === 'applied')).toHaveLength(1);
 
-    await Promise.all(
+    await finishAll(
       Array.from({ length: 50 }, (_, n) => scoring.settle(settled({ betId: `parallel-${n}`, winAmount: '0.1' }))),
     );
     await expectScore('15', at(0));
@@ -466,35 +534,65 @@ describe('reconciliation', () => {
     expect(await scores(db)).toEqual(correct);
   });
 
+  // DECISIONS 11: `--fix` updates a database whose scores still count rolled back bets for the time.
+  it('repairs rows written by the rule that counted rolled back bets', async () => {
+    await scoring.settle(settled({ betId: 'kept' }));
+    await scoring.settle(settled({ settledAt: at(40) }));
+    await scoring.settle(settled({ betId: 'only', playerId: 'bob' }));
+    await scoring.rollback(rollback());
+    await scoring.rollback(rollback({ betId: 'only' }));
+    await db.deleteFrom('player_scores').execute();
+    await db
+      .insertInto('player_scores')
+      .values([
+        { player_id: 'alice', total_usd: '10', last_changed_at: at(60) },
+        { player_id: 'bob', total_usd: '0', last_changed_at: at(60) },
+      ])
+      .execute();
+
+    expect(await findMismatches(db)).toEqual([
+      expect.objectContaining({
+        player_id: 'alice',
+        expected_changed_at: new Date(at(0)),
+        actual_changed_at: new Date(at(60)),
+      }),
+      expect.objectContaining({ player_id: 'bob', expected_usd: null, actual_usd: '0' }),
+    ]);
+    await rebuildScores(db);
+    await expectScore('10', at(0));
+  });
+
   it('can rebuild while events are processed', async () => {
     const events = Array.from({ length: 100 }, (_, n) => scoring.settle(settled({ betId: `bet-${n}` })));
     const rebuilds = Array.from({ length: 5 }, () => rebuildScores(db));
-    await Promise.all([...events, ...rebuilds]);
+    await finishAll<unknown>([...events, ...rebuilds]);
     await expectScore('1000', at(0));
   });
 
   // README "Reconciliation": the check and --fix are safe while events, including later rollbacks, are processed.
-  it('checks and rebuilds while rollbacks subtract points and move their times', async () => {
+  it('checks and rebuilds while rollbacks subtract points, move times and remove rows', async () => {
     for (let n = 0; n < 20; n++) {
-      await scoring.settle(settled({ betId: `undone-${n}`, settledAt: at(n) }));
-      await scoring.settle(settled({ betId: `moved-${n}`, settledAt: at(n) }));
+      await scoring.settle(settled({ betId: `undone-${n}`, settledAt: at(30 + n) }));
+      await scoring.settle(settled({ betId: `moved-${n}`, settledAt: at(30 + n) }));
+      await scoring.settle(settled({ betId: `only-${n}`, playerId: `player-${n}` }));
     }
-    await Promise.all(
+    await finishAll(
       Array.from({ length: 20 }, (_, n) => scoring.rollback(rollback({ betId: `moved-${n}`, rolledBackAt: at(100) }))),
     );
 
     const work = Array.from({ length: 20 }, (_, n) => [
       scoring.rollback(rollback({ betId: `undone-${n}`, rolledBackAt: at(150) })),
       scoring.rollback(rollback({ betId: `moved-${n}`, rolledBackAt: at(60 + n) })),
+      scoring.rollback(rollback({ betId: `only-${n}` })),
       scoring.settle(settled({ betId: `new-${n}`, settledAt: at(n) })),
     ]).flat();
     const rebuilds = Array.from({ length: 5 }, () => rebuildScores(db));
     const checks = Array.from({ length: 10 }, () => findMismatches(db));
-    const settledWork = await Promise.allSettled([...work, ...rebuilds]);
-    expect(settledWork.filter((result) => result.status === 'rejected')).toEqual([]);
+    const [found] = await finishAll<unknown>([Promise.all(checks), ...work, ...rebuilds]);
     // Each check is one snapshot, so it never sees a half-applied event.
-    expect(await Promise.all(checks)).toEqual(Array.from({ length: 10 }, () => []));
-    await expectScore('200', at(150));
+    expect(found).toEqual(Array.from({ length: 10 }, () => []));
+    expect(await bet(db, 'moved-19')).toMatchObject({ rolled_back_at: new Date(at(79)) });
+    await expectScore('200', at(19));
   });
 });
 
@@ -601,19 +699,15 @@ describe('one tournament per database', () => {
       FOR EACH ROW WHEN (NEW.currency = 'GBP') EXECUTE FUNCTION wait_at_commit()
     `.execute(db);
     try {
-      const blocker = await db.startTransaction().execute();
-      const starts: Promise<void>[] = [];
-      let results;
-      try {
-        await sql`SELECT pg_advisory_xact_lock(1)`.execute(blocker);
-        starts.push(claimDatabase(db, withRates({ ...config.USD_RATES, GBP: '1.27' })));
+      const holdCommit = (blocker: Db) => sql`SELECT pg_advisory_xact_lock(1)`.execute(blocker);
+      const starts = await whileBlocked(db, holdCommit, async (start) => {
+        const first = start(claimDatabase(db, withRates({ ...config.USD_RATES, GBP: '1.27' })));
         await waitForBlockedQueries(db, 1);
-        starts.push(claimDatabase(db, withRates({ ...config.USD_RATES, CAD: '0.73' })));
+        const second = start(claimDatabase(db, withRates({ ...config.USD_RATES, CAD: '0.73' })));
         await waitForBlockedQueries(db, 2); // the second start waits for the first one
-      } finally {
-        await blocker.rollback().execute();
-        results = await Promise.allSettled(starts);
-      }
+        return [first, second];
+      });
+      const results = await Promise.allSettled(starts);
       expect(results).toMatchObject([
         { status: 'fulfilled' },
         { status: 'rejected', reason: { message: expect.stringContaining('GBP is 1.27, configured: none') } },

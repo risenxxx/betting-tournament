@@ -14,6 +14,9 @@ export interface RollbackResult {
   playerId: string | null;
 }
 
+/** The bets that make up a score. Literals and not parameters, so that the partial index on `bets` always matches. */
+const IS_ACTIVE_WIN = sql<boolean>`status = 'settled' AND win_usd > 0`;
+
 /**
  * Each method is one transaction that first writes `bets` and then `player_scores`.
  * The bet row decides whether an event counts, so redelivery in any order is safe.
@@ -62,7 +65,7 @@ export class ScoringService {
         return 'applied';
       }
 
-      // The rollback came first: complete its tombstone. The status stays `rolled_back`.
+      // The rollback came first: complete its tombstone. The status stays `rolled_back`, so the bet never counts.
       const completed = await trx
         .updateTable('bets')
         .set(details)
@@ -70,10 +73,7 @@ export class ScoringService {
         .where('payload_hash', 'is', null)
         .returning('bet_id')
         .executeTakeFirst();
-      if (completed) {
-        await this.addToScore(trx, event.betId);
-        return 'applied';
-      }
+      if (completed) return 'applied';
 
       // The row has a hash by now. The fallback only satisfies the type checker and fails safe.
       return (await this.compareWithStored(trx, event.betId, hash)) ?? 'conflict';
@@ -97,26 +97,24 @@ export class ScoringService {
         .set({ status: 'rolled_back', rolled_back_at: event.rolledBackAt })
         .where('bet_id', '=', event.betId)
         .where('status', '=', 'settled')
-        .returning((eb) => ['player_id', eb('win_usd', '>', '0').as('had_points')])
+        .returning((eb) => ['player_id', 'win_usd', eb('win_usd', '>', '0').as('had_points')])
+        .$narrowType<{ player_id: string; win_usd: string }>()
         .executeTakeFirst();
       if (rolledBack) {
-        if (rolledBack.had_points) await this.subtractFromScore(trx, event.betId);
+        if (rolledBack.had_points) await this.removeFromScore(trx, rolledBack.player_id, rolledBack.win_usd);
         return { outcome: 'applied', playerId: rolledBack.player_id };
       }
 
-      // Already rolled back. The earliest timestamp counts: the result does not depend on delivery order,
-      // and repeating a cancellation cannot cost the player a rank.
+      // Already rolled back. The earliest timestamp is kept for audit, whatever the delivery order. It has no effect
+      // on the score.
       const moved = await trx
         .updateTable('bets')
         .set({ rolled_back_at: event.rolledBackAt })
         .where('bet_id', '=', event.betId)
         .where('rolled_back_at', '>', sql<Date>`${event.rolledBackAt}::timestamptz`)
-        .returning((eb) => ['player_id', eb('win_usd', '>', '0').as('had_points')])
+        .returning('player_id')
         .executeTakeFirst();
-      if (moved) {
-        if (moved.player_id !== null && moved.had_points) await this.recomputeLastChange(trx, moved.player_id);
-        return { outcome: 'applied', playerId: moved.player_id };
-      }
+      if (moved) return { outcome: 'applied', playerId: moved.player_id };
 
       const existing = await trx
         .selectFrom('bets')
@@ -128,9 +126,8 @@ export class ScoringService {
   }
 
   /**
-   * Adds the bet's `win_usd`, or 0 if the bet is already rolled back. In that case only
-   * `last_changed_at` moves, so both arrival orders of settle and rollback end in the same state.
-   * A lost bet or a tombstone selects no row and leaves the score untouched.
+   * Adds a new bet. A lost bet selects no row and leaves the score untouched. If a rollback is deleting the score
+   * row at the same time, this waits for its commit and then inserts a new row.
    */
   private async addToScore(trx: Trx, betId: string): Promise<void> {
     await trx
@@ -139,14 +136,10 @@ export class ScoringService {
       .expression((eb) =>
         eb
           .selectFrom('bets')
-          .select([
-            'player_id',
-            sql<string>`CASE status WHEN 'settled' THEN win_usd ELSE 0 END`.as('total_usd'),
-            sql<Date>`GREATEST(settled_at, rolled_back_at)`.as('last_changed_at'),
-          ])
+          .select(['player_id', 'win_usd', 'settled_at'])
           .where('bet_id', '=', betId)
-          .where('win_usd', '>', '0')
-          .$narrowType<{ player_id: string }>(),
+          .where(IS_ACTIVE_WIN)
+          .$narrowType<{ player_id: string; win_usd: string; settled_at: Date }>(),
       )
       .onConflict((oc) =>
         oc.column('player_id').doUpdateSet((eb) => ({
@@ -157,45 +150,37 @@ export class ScoringService {
       .execute();
   }
 
-  /** Subtracts the stored `win_usd`, so a rate change in config cannot affect a rollback. */
-  private async subtractFromScore(trx: Trx, betId: string): Promise<void> {
-    await trx
-      .updateTable('player_scores')
-      .from('bets')
-      .set((eb) => ({
-        total_usd: eb('player_scores.total_usd', '-', eb.ref('bets.win_usd').$notNull()),
-        last_changed_at: sql`GREATEST(player_scores.last_changed_at, bets.rolled_back_at)`,
-      }))
-      .whereRef('player_scores.player_id', '=', 'bets.player_id')
-      .where('bets.bet_id', '=', betId)
-      .returning('player_scores.player_id')
-      .executeTakeFirstOrThrow();
-  }
-
   /**
-   * The only change that can move `last_changed_at` back, so it is recomputed from all bets that count.
-   * The row lock comes first, in a statement of its own: the next statement then sees every bet whose
-   * transaction changed this score before. Later ones wait and apply their own change. Call it for a winning
-   * bet only: its score row exists, so there is something to lock.
+   * Takes out a winning bet that has just been rolled back, as if it had never been placed. Subtracts the stored
+   * `win_usd`, so a rate change in config cannot affect a rollback.
+   *
+   * The row lock comes first, in a statement of its own: the next statement then sees every bet that is part of the
+   * score. Bets that are added later wait for the lock. The row exists, because until this commit every other
+   * transaction sees the bet as active and cannot delete it.
    */
-  private async recomputeLastChange(trx: Trx, playerId: string): Promise<void> {
+  private async removeFromScore(trx: Trx, playerId: string, winUsd: string): Promise<void> {
     await trx
       .selectFrom('player_scores')
       .select('player_id')
       .where('player_id', '=', playerId)
       .forUpdate()
-      .executeTakeFirst();
+      .executeTakeFirstOrThrow();
+
+    const { latest } = await trx
+      .selectFrom('bets')
+      // As text, because a JavaScript date would cut the precision of PostgreSQL.
+      .select(sql<string | null>`MAX(settled_at)::text`.as('latest'))
+      .where('player_id', '=', playerId)
+      .where(IS_ACTIVE_WIN)
+      .executeTakeFirstOrThrow();
+
+    if (latest === null) {
+      await trx.deleteFrom('player_scores').where('player_id', '=', playerId).execute();
+      return;
+    }
     await trx
       .updateTable('player_scores')
-      .set((eb) => ({
-        last_changed_at: eb
-          .selectFrom('bets')
-          .select(sql<string>`MAX(GREATEST(settled_at, rolled_back_at))`.as('last_changed_at'))
-          .where('bets.player_id', '=', playerId)
-          .where(sql<boolean>`win_usd > 0`)
-          .$asScalar()
-          .$notNull(),
-      }))
+      .set((eb) => ({ total_usd: eb('total_usd', '-', winUsd), last_changed_at: latest }))
       .where('player_id', '=', playerId)
       .execute();
   }

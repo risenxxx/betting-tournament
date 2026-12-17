@@ -90,7 +90,8 @@ describe('bet events', () => {
       playerId: 'alice',
       outcome: 'duplicate',
     });
-    expect(await scores(db)).toEqual([{ player_id: 'alice', total_usd: '0', last_changed_at: new Date(at(30)) }]);
+    expect(await bet(db)).toMatchObject({ rolled_back_at: new Date(at(30)) });
+    expect(await scores(db)).toEqual([]);
     await sleep(300);
     expect(await harness.deadLetterCount()).toBe(0);
   });
@@ -110,13 +111,13 @@ describe('bet events', () => {
       outcome: 'applied',
     });
     expect(await deliver('bet.rollback', rollback())).toMatchObject({ outcome: 'duplicate' });
-    expect(await total()).toBe('0');
+    expect(await scores(db)).toEqual([]);
   });
 
   it('awards nothing when the rollback came first', async () => {
     expect(await deliver('bet.rollback', rollback())).toMatchObject({ outcome: 'applied', playerId: null });
     await deliver('bet.settled', settled());
-    expect(await total()).toBe('0');
+    expect(await scores(db)).toEqual([]);
     expect(await bet(db)).toMatchObject({ status: 'rolled_back', win_usd: '10' });
   });
 

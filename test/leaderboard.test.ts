@@ -1,7 +1,7 @@
 import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { ScoringService } from '../src/scoring/scoring.service.ts';
-import { at, config, connect, rollback, settled, truncate } from './support/fixtures.ts';
+import { at, config, connect, permutations, rollback, settled, truncate } from './support/fixtures.ts';
 import { startHarness } from './support/harness.ts';
 
 const db = connect();
@@ -113,28 +113,48 @@ it('breaks ties by the earlier change, then by player id', async () => {
   }
 });
 
-// DECISIONS 11: the earliest rollback counts, so repeating a cancellation cannot cost the player a rank.
-it('keeps a player ahead of an equal total when a rollback comes again with a later time', async () => {
-  for (const playerId of ['alice', 'bob']) {
-    await win(playerId, '10');
-    await win(playerId, '5', 1);
+// DECISIONS 11: a rolled back bet has no effect on the tie-break, as if it had never been placed.
+it.each([
+  ['before', 11],
+  ['after', 13.5],
+])('ignores a cancelled bet settled %s the tied wins, for every delivery order', async (_, hour) => {
+  const events = [
+    () => win('alice', '10', 12 * 3600),
+    () => win('bob', '10', 13 * 3600),
+    () => win('alice', '5', hour * 3600),
+    () => scoring.rollback(rollback({ betId: `alice-5-${hour * 3600}`, rolledBackAt: at(14 * 3600) })),
+  ];
+  const top = [
+    { rank: 1, playerId: 'alice', points: '10' },
+    { rank: 2, playerId: 'bob', points: '10' },
+  ];
+  for (const order of permutations(events)) {
+    await truncate(db);
+    for (const deliver of order) await deliver();
+    expect((await get('alice')).body).toEqual({ top, me: { rank: 1, points: '10' } });
+    expect((await get('bob')).body).toEqual({ top, me: { rank: 2, points: '10' } });
   }
-  const order = async () => (await get()).body.top.map((row: { playerId: string }) => row.playerId);
-  await scoring.rollback(rollback({ betId: 'alice-5-1', rolledBackAt: at(30) }));
-  await scoring.rollback(rollback({ betId: 'bob-5-1', rolledBackAt: at(60) }));
-  expect(await order()).toEqual(['alice', 'bob']);
+});
 
-  await scoring.rollback(rollback({ betId: 'alice-5-1', rolledBackAt: at(90) }));
-  expect((await get('alice')).body).toEqual({
-    top: [
-      { rank: 1, playerId: 'alice', points: '10' },
-      { rank: 2, playerId: 'bob', points: '10' },
-    ],
-    me: { rank: 1, points: '10' },
-  });
-  // An earlier copy that arrives last gives the same result as if it had come first.
-  await scoring.rollback(rollback({ betId: 'bob-5-1', rolledBackAt: at(20) }));
-  expect(await order()).toEqual(['bob', 'alice']);
+// Bob won first. His name sorts last, so only the time can put him ahead.
+it('keeps the order of equal totals when cancellations come again with other times', async () => {
+  await win('bob', '10');
+  await win('alice', '10', 1);
+  const cancel = async (playerId: string, second: number) => {
+    await win(playerId, '5', 2); // a copy of the same bet from the second call on
+    await scoring.rollback(rollback({ betId: `${playerId}-5-2`, rolledBackAt: at(second) }));
+    expect((await get('bob')).body).toEqual({
+      top: [
+        { rank: 1, playerId: 'bob', points: '10' },
+        { rank: 2, playerId: 'alice', points: '10' },
+      ],
+      me: { rank: 1, points: '10' },
+    });
+  };
+  await cancel('alice', 30);
+  await cancel('bob', 60); // later than the cancellation of alice
+  await cancel('bob', 90); // the same bet, later
+  await cancel('alice', 20); // the same bet, earlier
 });
 
 // DECISIONS 2 and 20: floor of the exact total, as an integer string without a fraction.

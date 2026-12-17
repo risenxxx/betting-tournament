@@ -78,11 +78,12 @@ it('lets `reconcile --fix` wait for a lock longer than the limits of the app', a
     .insertInto('player_scores')
     .values({ player_id: 'extra', total_usd: '1', last_changed_at: at(0) })
     .execute();
-  const [reconciling] = await withScoresLocked(db, async () => {
-    const command = promisify(execFile)('node', ['src/cli/reconcile.ts', '--fix'], {
-      env: { ...process.env, DATABASE_URL: config.DATABASE_URL, LOCK_TIMEOUT_MS: '100', STATEMENT_TIMEOUT_MS: '200' },
-    });
-    command.catch(() => {}); // a failure is reported below, after the lock is released
+  const [reconciling] = await withScoresLocked(db, async (start) => {
+    const command = start(
+      promisify(execFile)('node', ['src/cli/reconcile.ts', '--fix'], {
+        env: { ...process.env, DATABASE_URL: config.DATABASE_URL, LOCK_TIMEOUT_MS: '100', STATEMENT_TIMEOUT_MS: '200' },
+      }),
+    );
     await waitForBlockedQueries(db, 1);
     await sleep(600);
     return [command] as const;

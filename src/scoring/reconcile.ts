@@ -9,15 +9,12 @@ export interface Mismatch {
   actual_changed_at: Date | null;
 }
 
-/** What `player_scores` must contain according to `bets`. */
+/** What `player_scores` must contain according to `bets`: only players with a winning bet that is not rolled back. */
 function expectedScores(db: Db) {
   return db
     .selectFrom('bets')
-    .select([
-      'player_id',
-      sql<string>`COALESCE(SUM(win_usd) FILTER (WHERE status = 'settled'), 0)`.as('total_usd'),
-      sql<string>`MAX(GREATEST(settled_at, rolled_back_at))`.as('last_changed_at'),
-    ])
+    .select(['player_id', sql<string>`SUM(win_usd)`.as('total_usd'), sql<Date>`MAX(settled_at)`.as('last_changed_at')])
+    .where('status', '=', 'settled')
     .where('win_usd', '>', '0')
     .groupBy('player_id')
     .$narrowType<{ player_id: string }>();

@@ -48,7 +48,8 @@ enums or parameter properties there.
 4. **Arrival order does not matter.** The same set of events must end in the same `bets` and `player_scores` state. The
    exception is conflicting payloads for one `betId`: the first one stored wins.
 5. **`player_scores` is rebuildable from `bets`.** Do not store anything in it that `bets` cannot reproduce. If you
-   change how scores are written, change `expectedScores` in `reconcile.ts` too.
+   change how scores are written, change `expectedScores` in `reconcile.ts` too, and
+   add a migration that rebuilds existing rows.
 6. **Committed migrations are immutable.** Add a new numbered file. A hook and CI block edits.
 7. **Write `bets` first, then `player_scores`.** A different order can deadlock.
 8. **Never drop an event silently.** It is applied, logged as ignored, or dead-lettered.

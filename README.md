@@ -93,7 +93,7 @@ Every processed event produces one JSON log line with `event`, `betId`, `playerI
 - **Any order.** A rollback that arrives before its bet leaves a tombstone, and the later bet adds no points. Only conflicting
   payloads for one `betId` depend on order: the first one stored wins, and the other is dead-lettered.
 - **Consistent leaderboard.** `top` and `me` come from one snapshot. The order is total, then who reached it first, then player
-  id, so ranks are unique.
+  id, so ranks are unique. Rolled back bets have no influence.
 - **Rebuildable scores.** Each bet keeps its rate, `win_usd` and status. `pnpm reconcile` compares `player_scores` with them,
   `--fix` rebuilds it, and both are safe while events are processed.
 
@@ -105,7 +105,8 @@ The assignment leaves these open. Reasons and alternatives are in [DECISIONS.md]
 - `bet.rollback` is `{ betId, rolledBackAt }`.
 - USD rates are fixed for the whole tournament; only new currencies can be added. The applied rate is stored on the bet. A new
   bet without a rate is dead-lettered.
-- If one bet is rolled back several times, the earliest `rolledBackAt` counts.
+- A rolled back bet counts as if it had never been placed, for points and for ties. `rolledBackAt` is stored for audit only; of
+  several rollbacks of one bet, the earliest is kept.
 - A bet belongs to the tournament by its `settledAt`, however late it arrives.
 - Players are ranked from 1 full point. Smaller wins still add up.
 - A rollback counts even after the end of the tournament. Results are never frozen.
@@ -155,6 +156,7 @@ new currency can be added at any time and is fixed from then on.
 - `property.test.ts`: random streams of settles and rollbacks with copies, shuffled and processed by three app instances,
   compared with an in-memory model.
 - `events.test.ts`: schemas, payload hash and configuration.
+- `upgrade.test.ts`: the migration of a database that was filled by an earlier version.
 - `timeouts.test.ts`: time limits of the app, with a conflicting lock.
 - `producer.test.ts`: bet ids of a producer run.
 - `guard.test.ts`: the hook that blocks force pushes by coding agents.
@@ -216,6 +218,21 @@ messages that wait for a delayed retry.
 5. Stop the app and keep the database as the archive.
 6. Set the new `DATABASE_URL`, `TOURNAMENT_START` and `TOURNAMENT_END`. This is also the only moment when rates in `USD_RATES` can
    change. Create and migrate the new database, start the app and then the producers.
+
+### Updating to the current tie-break rule
+
+Older databases contain times of rolled back bets in `player_scores`. Migration `0006` rebuilds the table once. Totals do not
+change, but players with equal totals can change places.
+
+With this compose file, `docker compose up --build` does everything: it stops the old app before it migrates. Elsewhere:
+
+1. Stop all instances of the app. An old one that still runs after the migration would write by the old rule again. Events wait in
+   the queue.
+2. Optional: run `pnpm reconcile` of the old version. The rebuild repairs mismatches of any other origin too, without a report.
+3. Run `pnpm migrate`, then start the new version. If an old instance did run in between, `pnpm reconcile --fix` repairs it.
+
+This does not change `bets`. A bet that was rolled back several times while the latest time still won keeps that time, because
+earlier ones were not stored. It affects the audit data only.
 
 ### Changing `DELIVERY_LIMIT` or `RETRY_DELAY_MS`
 
