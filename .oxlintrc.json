@@ -1,12 +1,38 @@
 {
   "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["typescript", "unicorn", "oxc", "import", "promise"],
+  "plugins": ["typescript", "unicorn", "oxc", "import", "promise", "vitest"],
   "options": { "typeAware": true },
   "categories": { "correctness": "error", "suspicious": "error", "perf": "error" },
   "env": { "node": true },
-  "ignorePatterns": ["dist"],
+  "ignorePatterns": ["dist", "reports", ".stryker-tmp"],
   "rules": {
     // A NestJS module is a class that carries only its decorator.
-    "typescript/no-extraneous-class": ["error", { "allowWithDecorator": true }]
-  }
+    "typescript/no-extraneous-class": ["error", { "allowWithDecorator": true }],
+    "no-await-in-loop": "off",
+    "import/no-named-as-default-member": "off",
+    // NestJS declares its option types as classes and expects object literals.
+    "typescript/no-unsafe-class-instance-assignment": "off"
+  },
+  "overrides": [
+    {
+      "files": ["test/**"],
+      "rules": {
+        "unicorn/consistent-function-scoping": "off",
+        "vitest/expect-expect": ["error", { "assertFunctionNames": ["expect", "expectScore"] }]
+      }
+    },
+    {
+      // Scoring, rollback and currency: money math belongs in SQL.
+      "files": ["src/scoring/**", "src/events.ts", "src/leaderboard/**", "src/db/**"],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          { "name": "parseFloat", "message": "Money math belongs in SQL." },
+          { "name": "parseInt", "message": "Money math belongs in SQL." },
+          { "name": "Number", "message": "Money math belongs in SQL." }
+        ],
+        "no-implicit-coercion": "error"
+      }
+    }
+  ]
 }

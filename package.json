@@ -5,27 +5,48 @@
   "type": "module",
   "scripts": {
     "build": "swc src -d dist --strip-leading-paths --delete-dir-on-start",
-    "start": "pnpm build && node dist/main.js",
+    "start": "pnpm build && node --env-file-if-exists=.env dist/main.js",
+    "migrate": "node --env-file-if-exists=.env src/cli/migrate.ts",
+    "produce": "node --env-file-if-exists=.env src/cli/produce.ts",
+    "reconcile": "node --env-file-if-exists=.env src/cli/reconcile.ts",
     "lint": "oxlint --deny-warnings && prettier --check .",
     "format": "prettier --write .",
     "typecheck": "tsc --noEmit",
-    "check": "pnpm lint && pnpm typecheck"
+    "test": "vitest run",
+    "test:mutation": "stryker run",
+    "benchmark": "pnpm build && node scripts/benchmark-leaderboard.mjs",
+    "check": "pnpm lint && pnpm typecheck && pnpm test"
   },
   "dependencies": {
     "@nestjs/common": "12.7.0",
     "@nestjs/core": "12.7.0",
     "@nestjs/platform-fastify": "12.7.0",
+    "kysely": "0.29.9",
+    "nestjs-pino": "5.3.2",
+    "pg": "8.23.1",
+    "pino": "10.4.0",
+    "pino-http": "11.0.0",
+    "rabbitmq-client": "5.2.0",
     "reflect-metadata": "0.2.2",
-    "rxjs": "7.8.2"
+    "rxjs": "7.8.2",
+    "zod": "4.6.7"
   },
   "devDependencies": {
+    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/vitest-runner": "10.1.1",
     "@swc/cli": "0.8.2",
     "@swc/core": "1.16.31",
     "@types/node": "26.6.12",
+    "@types/pg": "8.23.1",
+    "fast-check": "4.11.0",
+    "fastify": "5.12.8",
+    "lefthook": "2.3.3",
     "oxlint": "1.98.0",
     "oxlint-tsgolint": "7.0.2009",
     "prettier": "3.10.3",
-    "typescript": "7.0.2"
+    "testcontainers": "12.2.3",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
   },
   "engines": {
     "node": ">=26 <27"
