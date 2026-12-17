@@ -23,7 +23,8 @@ import {
 } from './support/fixtures.ts';
 
 // Scoring against PostgreSQL without the queue. Stryker runs this file for every mutant.
-const db = connect();
+// The service has to choose its isolation level itself: with REPEATABLE READ, the concurrency tests below fail.
+const db = connect('repeatable read');
 const scoring = new ScoringService(db, config);
 
 beforeEach(() => truncate(db));
@@ -78,9 +79,8 @@ describe('settle', () => {
   });
 
   it('rejects a currency without a rate and stores nothing', async () => {
-    await expect(scoring.settle(settled({ currency: 'XXX' }))).rejects.toThrow(RejectedEventError);
     await expect(scoring.settle(settled({ currency: 'XXX' }))).rejects.toThrow(
-      'no USD rate configured for currency "XXX"',
+      new RejectedEventError('no USD rate configured for currency "XXX"'),
     );
     expect(await bet(db)).toBeUndefined();
   });
@@ -89,7 +89,8 @@ describe('settle', () => {
     await scoring.settle(settled());
     expect(await scoring.settle(settled())).toBe('duplicate');
     expect(await scoring.settle(settled({ winAmount: '11' }))).toBe('conflict');
-    expect(await bet(db)).toMatchObject({ win_amount: '10' });
+    expect(await scoring.settle(settled({ stake: '6' }))).toBe('conflict'); // although it has no effect on the points
+    expect(await bet(db)).toMatchObject({ win_amount: '10', stake: '5' });
     await expectScore('10', at(0));
   });
 });
@@ -187,6 +188,14 @@ describe('tournament window', () => {
   ])('settledAt %s is %s', async (settledAt, outcome) => {
     expect(await scoring.settle(settled({ settledAt }))).toBe(outcome);
     expect((await bet(db)) === undefined).toBe(outcome === 'out_of_window');
+  });
+
+  it('rolls a bet back even after the end of the tournament', async () => {
+    await scoring.settle(settled());
+    const rolledBackAt = '2026-03-01T00:00:00.000Z';
+    expect(await scoring.rollback(rollback({ rolledBackAt }))).toMatchObject({ outcome: 'applied' });
+    expect(await bet(db)).toMatchObject({ status: 'rolled_back', rolled_back_at: new Date(rolledBackAt) });
+    await expectNoScore();
   });
 
   it('reports a counted bet that comes back with a date outside the window as a conflict', async () => {

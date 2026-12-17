@@ -18,8 +18,13 @@ export const config: Config = Env.parse({
   USD_RATES: '{"USD":"1","EUR":"1.08","JPY":"0.0067"}',
 });
 
-export function connect(): Db {
-  return createDb(config.DATABASE_URL);
+/** `defaultIsolation` stands for a server whose default is not READ COMMITTED. */
+export function connect(defaultIsolation?: 'repeatable read'): Db {
+  const url = new URL(config.DATABASE_URL);
+  if (defaultIsolation) {
+    url.searchParams.set('options', `-c default_transaction_isolation=${defaultIsolation.replace(' ', '\\ ')}`);
+  }
+  return createDb(url.href);
 }
 
 export async function truncate(db: Db): Promise<void> {

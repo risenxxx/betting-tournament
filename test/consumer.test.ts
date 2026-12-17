@@ -143,11 +143,15 @@ describe('dead-lettering', () => {
   });
 
   it.each([
-    ['an unknown currency', { ...settled(), currency: 'XXX' }],
-    ['a numeric amount', { ...settled(), winAmount: 10 }],
-    ['a body that is not JSON', 'not json'],
-  ])('sends %s to the dead-letter queue without retries', async (_, body) => {
-    expect(await deliver('bet.settled', body)).toMatchObject({ outcome: 'dead_lettered' });
+    ['an unknown currency', { ...settled(), currency: 'XXX' }, { betId: 'bet-1', playerId: 'alice' }],
+    ['a numeric amount', { ...settled(), winAmount: 10 }, { betId: 'bet-1', playerId: 'alice' }],
+    ['a body that is not JSON', 'not json', {}],
+  ])('sends %s to the dead-letter queue without retries and logs its ids', async (_, body, ids) => {
+    expect(await deliver('bet.settled', body)).toMatchObject({
+      event: 'bet.settled',
+      outcome: 'dead_lettered',
+      ...ids,
+    });
     expect(await harness.nextDeadLetter()).toMatchObject({ body, headers: { 'x-first-death-reason': 'rejected' } });
     expect(await bet(db)).toBeUndefined();
   });
@@ -185,7 +189,8 @@ describe('infrastructure failures', () => {
     expect(await total()).toBe('12.7');
   });
 
-  it('dead-letters an event when the delivery limit is reached', async () => {
+  // DECISIONS 10: without the delays, a short outage would use up the delivery limit within milliseconds.
+  it('waits before every retry and dead-letters the event when the delivery limit is reached', async () => {
     await breakScores();
     try {
       await harness.publish('bet.settled', settled());
@@ -193,23 +198,11 @@ describe('infrastructure failures', () => {
         body: { betId: 'bet-1' },
         headers: { 'x-first-death-reason': 'delivery_limit' },
       });
-      expect(harness.outcomes()).toEqual(['retried', 'retried', 'retried', 'dead_lettered']);
     } finally {
       await repairScores();
     }
-  });
-
-  // DECISIONS 10: without the delays, a short outage would use up the delivery limit within milliseconds.
-  it('waits at least the configured time before every retry', async () => {
-    await breakScores();
-    try {
-      await harness.publish('bet.settled', settled());
-      await harness.nextDeadLetter();
-    } finally {
-      await repairScores();
-    }
+    expect(harness.outcomes()).toEqual(['retried', 'retried', 'retried', 'dead_lettered']);
     const times = harness.log.map((line) => line.time);
-    expect(times).toHaveLength(4);
     // The broker waits 100, 200 and 300 ms. Only lower bounds, with a margin for its timer: a slow machine is later.
     for (const [index, minimum] of [80, 160, 240].entries()) {
       expect(times[index + 1]! - times[index]!).toBeGreaterThanOrEqual(minimum);

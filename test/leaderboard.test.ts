@@ -1,5 +1,6 @@
 import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { LeaderboardService } from '../src/leaderboard/leaderboard.service.ts';
 import { ScoringService } from '../src/scoring/scoring.service.ts';
 import { at, config, connect, permutations, rollback, settled, truncate } from './support/fixtures.ts';
 import { startHarness } from './support/harness.ts';
@@ -191,9 +192,10 @@ it('breaks ties below the top 100 like inside it', async () => {
   await win('a-early', '10', 1);
   await win('Z-early', '10', 1);
   await win('less', '9.99');
+  await win('one', '1');
   await win('tiny', '0.99');
-  const order = ['more', 'Z-early', 'a-early', 'b-early', 'late', 'less'];
-  const points = ['10', '10', '10', '10', '10', '9'];
+  const order = ['more', 'Z-early', 'a-early', 'b-early', 'late', 'less', 'one'];
+  const points = ['10', '10', '10', '10', '10', '9', '1'];
 
   const { body } = await get();
   expect(body.top.slice(98)).toEqual([
@@ -204,6 +206,26 @@ it('breaks ties below the top 100 like inside it', async () => {
     expect((await get(playerId)).body.me).toEqual({ rank: 99 + index, points: points[index] });
   }
   expect((await get('tiny')).body.me).toBeNull();
+});
+
+// DECISIONS 13: both queries use one snapshot.
+it('does not mix two states when a score changes between the two queries', async () => {
+  await Promise.all(Array.from({ length: 101 }, (_, n) => win(`player-${n}`, `${1000 - n}`)));
+  const service = app.get(LeaderboardService);
+  const top = service['top'].bind(service);
+  service['top'] = async (trx) => {
+    const rows = await top(trx);
+    await win('new-leader', '5000'); // committed through another connection
+    return rows;
+  };
+  try {
+    const { body } = await get('player-100');
+    expect(body.top[0]).toMatchObject({ playerId: 'player-0' });
+    expect(body.me).toEqual({ rank: 101, points: '900' });
+  } finally {
+    service['top'] = top;
+  }
+  expect((await get('player-100')).body.me).toEqual({ rank: 102, points: '900' });
 });
 
 it('does not rank a player without points', async () => {
