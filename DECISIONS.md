@@ -389,9 +389,10 @@ is switched off in `stryker.config.json`.
   the checks. An issue for an optimization needs a measurement first.
 - **Why:** an agent starts with little context, so the goal must be written down where the engineer can correct it. Small pull
   requests can be reviewed and rejected one by one. Independent tasks could also run in parallel, each in its own Git worktree.
-- **Merges:** the engineer decides about every merge. For the follow-up pull requests the engineer gave the permission in the chat
-  with the agent, naming them, and the agent then ran the merge command. AGENTS.md
-  forbids this to an agent and names no exception, on purpose: only the engineer can make one, for a named pull request. GitHub shows the account of the engineer in both cases, because the agent uses it.
+- **Merges:** the engineer decides about every merge. For the follow-up pull requests the engineer gave the permission in the
+  chat with the agent, naming them, and the agent then ran the merge command. AGENTS.md forbids this to an agent and names no
+  exception, on purpose: only the engineer can make one, for a named pull request. GitHub shows the account of the engineer in
+  both cases, because the agent uses it.
 - **Exceptions:** two changes of the documents have no issue, pull requests #10 and #15. The commit of #10 was pushed to `main`
   directly, as the engineer allowed, and GitHub then marked the pull request as merged.
 - **Source:** engineer.
