@@ -1,0 +1,85 @@
+import { sql } from 'kysely';
+import { expect, inject, vi } from 'vitest';
+import { type Config, Env } from '../../src/config.ts';
+import { createDb, type Db } from '../../src/db/database.ts';
+import type { BetRollback, BetSettled } from '../../src/events.ts';
+
+export const config: Config = Env.parse({
+  DATABASE_URL: inject('databaseUrl'),
+  RABBITMQ_URL: inject('rabbitmqUrl'),
+  PORT: '3000',
+  PREFETCH: '10',
+  DELIVERY_LIMIT: '3',
+  RETRY_DELAY_MS: '100',
+  LOCK_TIMEOUT_MS: '5000',
+  STATEMENT_TIMEOUT_MS: '10000',
+  TOURNAMENT_START: '2026-01-01T00:00:00Z',
+  TOURNAMENT_END: '2026-02-01T00:00:00Z',
+  USD_RATES: '{"USD":"1","EUR":"1.08","JPY":"0.0067"}',
+});
+
+export function connect(): Db {
+  return createDb(config.DATABASE_URL);
+}
+
+export async function truncate(db: Db): Promise<void> {
+  await sql`TRUNCATE bets, player_scores`.execute(db);
+}
+
+/** A moment inside the test tournament. */
+export function at(second: number): string {
+  return new Date(Date.UTC(2026, 0, 10) + second * 1_000).toISOString();
+}
+
+export function settled(overrides: Partial<BetSettled> = {}): BetSettled {
+  return {
+    betId: 'bet-1',
+    playerId: 'alice',
+    currency: 'USD',
+    stake: '5',
+    winAmount: '10',
+    settledAt: at(0),
+    ...overrides,
+  };
+}
+
+export function rollback(overrides: Partial<BetRollback> = {}): BetRollback {
+  return { betId: 'bet-1', rolledBackAt: at(60), ...overrides };
+}
+
+export function bet(db: Db, betId = 'bet-1') {
+  return db.selectFrom('bets').selectAll().where('bet_id', '=', betId).executeTakeFirst();
+}
+
+export function scores(db: Db) {
+  return db
+    .selectFrom('player_scores')
+    .select(['player_id', sql<string>`trim_scale(total_usd)::text`.as('total_usd'), 'last_changed_at'])
+    .orderBy('player_id')
+    .execute();
+}
+
+/** Waits until exactly `count` queries wait for a lock. */
+export async function waitForBlockedQueries(db: Db, count: number): Promise<void> {
+  await vi.waitFor(
+    async () => {
+      const { rows } = await sql`SELECT pid FROM pg_locks WHERE NOT granted`.execute(db);
+      expect(rows).toHaveLength(count);
+    },
+    { timeout: 10_000 },
+  );
+}
+
+/**
+ * Blocks all writes to `player_scores` while `work` runs, and always releases them, also if it fails.
+ * Return pending writes inside an array: a bare promise would be awaited while the lock is still held.
+ */
+export async function withScoresLocked<T>(db: Db, work: () => Promise<T>): Promise<T> {
+  const blocker = await db.startTransaction().execute();
+  try {
+    await sql`LOCK TABLE player_scores IN EXCLUSIVE MODE`.execute(blocker);
+    return await work();
+  } finally {
+    await blocker.rollback().execute();
+  }
+}

@@ -1,3 +1,7 @@
 # Dependency build scripts are denied unless listed here.
 allowBuilds:
+  lefthook: true # installs the git hooks
   '@swc/core': false
+  cpu-features: false
+  protobufjs: false
+  ssh2: false

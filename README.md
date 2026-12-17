@@ -1,28 +1,229 @@
 # Betting Tournament
 
-The goal is an event-driven service that awards tournament points for won bets and serves a leaderboard. The requirements
-are in [TASK.md](TASK.md).
+A NestJS service that turns `bet.settled` and `bet.rollback` events from RabbitMQ into tournament points (1 point per 1 USD
+won) and serves a leaderboard. The focus is correct totals under redelivery, reordering and concurrency.
 
-The repository currently contains the project foundation only: the TypeScript toolchain and an empty NestJS application.
-It has no routes, database or message queue yet.
+- [TASK.md](TASK.md): the assignment
+- [DECISIONS.md](DECISIONS.md): what was decided and why, and what is still open
+- [AGENTS.md](AGENTS.md): invariants and rules for coding agents
 
-## Prerequisites
+## Architecture
 
-- Node.js 26 (the exact version is in [.nvmrc](.nvmrc))
-- pnpm 12
+```mermaid
+flowchart LR
+  P[Producer] -->|bet.settled, bet.rollback| X{{"exchange: bets"}}
+  X --> Q[["tournament.bet-events<br/>quorum queue"]]
+  Q -->|prefetch| C[Consumer]
+  C -->|"one transaction, then ack"| DB[("PostgreSQL<br/>bets → player_scores")]
+  Q -->|"rejected or delivery limit"| D[["tournament.bet-events.dlq"]]
+  DB --> H["GET /leaderboard"]
+```
 
-## Installation
+`bets` is the source of truth. `player_scores` is a projection updated in the same transaction. The core is
+[scoring.service.ts](src/scoring/scoring.service.ts).
+
+## Quick start
+
+Only Docker is needed:
+
+```sh
+docker compose up --build --detach --wait app
+docker compose exec app node dist/cli/produce.js normal
+sleep 2
+curl -H 'X-Player-Id: carol' localhost:3000/leaderboard
+```
+
+The app processes events asynchronously. If the result is not yet the one shown under [Leaderboard API](#leaderboard-api),
+repeat the last command.
+
+This starts PostgreSQL and RabbitMQ, applies the migrations, starts the app on port 3000 and publishes a few events. The
+RabbitMQ UI is at http://localhost:15672 (`tournament` / `tournament`).
+
+## Example messages
+
+Exchange `bets` (topic). The routing key is the event type.
+
+```jsonc
+// bet.settled
+{ "betId": "b1", "playerId": "alice", "currency": "EUR", "stake": "5", "winAmount": "20.50", "settledAt": "2026-12-05T10:00:00Z" }
+// bet.rollback
+{ "betId": "b1", "rolledBackAt": "2026-12-05T11:00:00Z" }
+```
+
+**Amounts are decimal strings.** A JSON number such as `"winAmount": 20.5` is dead-lettered, because it may have lost precision
+before it got here.
+
+Every processed event produces one JSON log line with `event`, `betId`, `playerId` and `outcome`:
+
+| Outcome         | Meaning                                                                           | Message     |
+| --------------- | --------------------------------------------------------------------------------- | ----------- |
+| `applied`       | Stored, and the score updated if needed                                           | acked       |
+| `duplicate`     | Already processed, nothing changed                                                | acked       |
+| `out_of_window` | `settledAt` is outside the tournament                                             | acked       |
+| `conflict`      | Same `betId`, different payload                                                   | dead-letter |
+| `dead_lettered` | Invalid event, a new bet in an unknown currency, or the delivery limit is reached | dead-letter |
+| `retried`       | Temporary failure, for example the database is down                               | redelivered |
+
+## Leaderboard API
+
+`GET /leaderboard`, with an optional `X-Player-Id` header:
+
+```json
+{
+  "top": [
+    { "rank": 1, "playerId": "bob", "points": "21" },
+    { "rank": 2, "playerId": "alice", "points": "10" },
+    { "rank": 3, "playerId": "carol", "points": "1" }
+  ],
+  "me": { "rank": 3, "points": "1" }
+}
+```
+
+- `top` has at most 100 players. `points` is an exact integer sent as a string, because totals can exceed 2^53.
+- `me` is `null` without the header, for an unknown player and for a player below 1 point. A malformed header gives `400`.
+
+## Correctness guarantees
+
+- **At-least-once delivery, counted once.** The message is acknowledged after the commit. A redelivery finds the row in `bets`
+  and changes nothing.
+- **One transaction per event.** The bet row and the score change together, always `bets` first. The total is changed by an
+  atomic increment, so parallel consumers cannot lose an update.
+- **Exact arithmetic.** Amounts and rates are strings in TypeScript and `numeric` in PostgreSQL. Totals are never rounded; only
+  the displayed points are floored.
+- **Any order.** A rollback that arrives before its bet leaves a tombstone, and the later bet adds no points. Only conflicting
+  payloads for one `betId` depend on order: the first one stored wins, and the other is dead-lettered.
+- **Consistent leaderboard.** `top` and `me` come from one snapshot. The order is total, then who reached it first, then player
+  id, so ranks are unique.
+- **Rebuildable scores.** Each bet keeps its rate, `win_usd` and status. `pnpm reconcile` compares `player_scores` with them,
+  `--fix` rebuilds it, and both are safe while events are processed.
+
+## Important domain assumptions
+
+The assignment leaves these open. Reasons and alternatives are in [DECISIONS.md](DECISIONS.md).
+
+- Points come from the whole `winAmount`, not from the net win.
+- `bet.rollback` is `{ betId, rolledBackAt }`.
+- USD rates are fixed for the whole tournament; only new currencies can be added. The applied rate is stored on the bet. A new
+  bet without a rate is dead-lettered.
+- If one bet is rolled back several times, the earliest `rolledBackAt` counts.
+- A bet belongs to the tournament by its `settledAt`, however late it arrives.
+- Players are ranked from 1 full point. Smaller wins still add up.
+- A rollback counts even after the end of the tournament. Results are never frozen.
+
+## Development commands
+
+These need Node.js 26 and pnpm 12. Docker must be running for the tests. `pnpm install` also sets up git hooks, and a commit
+needs [gitleaks](https://github.com/gitleaks/gitleaks#installing) in the `PATH` (tested with 8.30).
 
 ```sh
 pnpm install
+cp .env.example .env         # connects to the services started by docker compose
+
+pnpm produce <scenario>      # see below
+pnpm reconcile               # exit code 1 if player_scores differs from bets
+pnpm reconcile --fix         # rebuild player_scores
+pnpm migrate
+
+pnpm check                   # lint, typecheck, tests
+pnpm test:mutation           # Stryker on src/scoring
+pnpm benchmark               # optional, leaderboard latency on a disposable database
 ```
 
-## Commands
+| Scenario                 | Expected effect                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------- |
+| `normal`                 | alice +10, bob +21.6, carol +1, dave lost, erin undone                                      |
+| `duplicates`             | 3 copies of one bet: alice +10                                                              |
+| `rollback-before-settle` | no points                                                                                   |
+| `double-rollback`        | no points                                                                                   |
+| `unknown-currency`       | 1 message in the dead-letter queue                                                          |
+| `conflicting-payload`    | the first one processed is counted (normally alice +10), 1 message in the dead-letter queue |
+| `burst-one-player`       | 500 concurrent events: burst +500                                                           |
 
-| Command          | What it does                                      |
-| ---------------- | ------------------------------------------------- |
-| `pnpm check`     | Lint, formatting check and typecheck              |
-| `pnpm build`     | Compile `src` to `dist`                           |
-| `pnpm start`     | Build and start on `PORT` (3000 if it is not set) |
-| `pnpm format`    | Format the code                                   |
-| `pnpm typecheck` | Typecheck only                                    |
+Bet ids are new on every run, so scenarios can be repeated.
+
+All settings are in [.env.example](.env.example). `USD_RATES` must contain `"USD": "1"`. The tournament dates and rates are
+recorded in the database at the first start. Later starts with other dates, with another rate or without a recorded rate fail. A
+new currency can be added at any time and is fixed from then on.
+
+## Testing and verification
+
+`pnpm test` starts real PostgreSQL and RabbitMQ with Testcontainers.
+
+- `scoring.test.ts`: scoring rules, races, constraints and reconciliation on PostgreSQL. Stryker uses this file.
+- `consumer.test.ts`: the whole path through the queue, with dead-lettering, a broken database and a lost connection.
+- `leaderboard.test.ts`: the endpoint, ties, positions below 100.
+- `property.test.ts`: random streams of settles and rollbacks with copies, shuffled and processed by three app instances,
+  compared with an in-memory model.
+- `events.test.ts`: schemas, payload hash and configuration.
+- `timeouts.test.ts`: time limits of the app, with a conflicting lock.
+- `producer.test.ts`: bet ids of a producer run.
+- `guard.test.ts`: the hook that blocks force pushes by coding agents.
+
+`scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API. CI runs all of this, with a minimum mutation
+score of 95% for `src/scoring`.
+
+## Engineering workflow
+
+The engineer owns requirements, business rules, contracts and merges. Coding agents help to implement, review and test. The
+deterministic checks in CI are the gate; a finding of an AI review is a claim until it is confirmed in the code.
+
+- [AGENTS.md](AGENTS.md) is the shared instruction file for Claude Code, Codex and other agents.
+- `/verify-change` runs an independent correctness review and independent, requirements-derived tests before the project checks.
+- `/implement-issue <number>` takes a GitHub issue to a pull request and stops before the merge.
+
+The skills are for [Claude Code](https://code.claude.com); nothing else in the repository needs them.
+[DECISIONS.md](DECISIONS.md), entry 16, says which reviews have and have not been done.
+
+## Operational limitations
+
+- One tournament per database. The next one needs a new database, see below.
+- One deployment per RabbitMQ virtual host. The queue name is fixed, so two deployments would split the events.
+- Retries cover about 4.5 minutes of downtime. After that, messages wait in the dead-letter queue and are replayed by hand.
+- After a currency is added, instances that still run without it dead-letter its bets, and cannot restart until their
+  `USD_RATES` has it too. Replay these dead letters when all instances are updated.
+- A statement of the app is cancelled after `STATEMENT_TIMEOUT_MS`, and a wait for a lock after `LOCK_TIMEOUT_MS`. Events are then
+  redelivered, which uses up the delivery limit. A `pnpm reconcile --fix` that locks the scores for more than about 4.5 minutes
+  would therefore dead-letter events.
+- The position of a player below the top 100 takes time linear in the rank. Latency was measured without concurrent load only.
+- `X-Player-Id` is trusted, as the assignment requires. There is no authentication, and there are no metrics or health endpoints.
+
+### Where the settings are
+
+The containers read their settings from `docker-compose.yml`. `.env` is only for the `pnpm` commands on the host. Change both, and
+run the commands against the same database.
+
+### Letting the queue run empty
+
+Both procedures below need an empty queue `tournament.bet-events`. Stop the producers and keep the app running with its current
+settings until this shows 0 messages, twice and at least 30 seconds apart:
+
+```sh
+docker compose exec rabbitmq rabbitmqctl list_queues name messages
+```
+
+The second look is needed because the number lags behind by some seconds. Do not rely on `messages_ready`: it does not include
+messages that wait for a delayed retry.
+
+### Starting the next tournament
+
+1. Let the queue run empty.
+2. Resolve the dead-letter queue while the old tournament is still running: fix the cause, for example a missing rate, and replay
+   what should count. In the new database an old bet would be ignored as `out_of_window`, and the old result would stay wrong.
+   Invalid and conflicting events are dead-lettered again; a person decides about them.
+3. Replayed events are back in the queue, so let it run empty again. Repeat step 2 for new dead letters that should count.
+4. Run `pnpm reconcile`. If it reports mismatches, find the cause, run `pnpm reconcile --fix` and check again. Continue only with
+   0 mismatches.
+5. Stop the app and keep the database as the archive.
+6. Set the new `DATABASE_URL`, `TOURNAMENT_START` and `TOURNAMENT_END`. This is also the only moment when rates in `USD_RATES` can
+   change. Create and migrate the new database, start the app and then the producers.
+
+### Changing `DELIVERY_LIMIT` or `RETRY_DELAY_MS`
+
+They are arguments of the queue. With other values than the existing queue has, neither the app nor the producer starts
+(`PRECONDITION_FAILED`).
+
+1. Let the queue run empty, then stop all instances of the app.
+2. Delete the queue: `docker compose exec rabbitmq rabbitmqctl delete_queue tournament.bet-events`. This also deletes messages
+   that are still in it, and quorum queues do not support `--if-empty`.
+3. Start the app with the new values, which declares the queue again, and only then the producers. Until then the exchange has
+   nowhere to route events and drops them.

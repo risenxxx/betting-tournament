@@ -1,0 +1,382 @@
+# Decisions
+
+What was decided and why. [TASK.md](TASK.md) holds the assignment; everything here is an interpretation of it or a
+technical choice.
+
+Entry numbers are stable identifiers, because tests refer to them. They are grouped by topic, so they are not in order.
+
+**Source** says where a decision came from:
+
+- **Engineer**: set in the brief for the implementation or confirmed later by the engineer responsible for it.
+- **Agent proposal**: chosen by the coding agent where the brief was silent. It is documented and tested, but not a
+  confirmed business rule.
+
+## Monetary precision
+
+### 2. When is the score rounded?
+
+- **Context:** 1 point is 1 USD, but wins have fractions.
+- **Decision:** `player_scores.total_usd` is exact. The API shows `floor(total)`. Ranking uses the exact total.
+- **Alternatives:** rounding each bet. It loses value: ten wins of 0.5 USD must give 5 points, not 0.
+- **Consequences:** two players can show the same points and have different ranks.
+- **Source:** engineer.
+
+### 3. Where does money math happen?
+
+- **Context:** JavaScript numbers are binary floats.
+- **Decision:** in PostgreSQL `numeric`, inside the query. The app passes decimal strings checked by a regex. Lint forbids
+  `Number`, `parseFloat` and `parseInt` in the modules that handle money.
+- **Alternatives:** a decimal library in Node.js; integer minor units, which need a table of decimals per currency.
+- **Consequences:** `numeric` multiplication and addition are exact, and the value never leaves the database between
+  conversion and total.
+- **Source:** engineer.
+
+### 20. How are points represented in the API?
+
+- **Context:** one accepted bet can be worth 18 digits, but JavaScript clients read JSON numbers exactly only up to 2^53.
+- **Decision:** a decimal string in `top` and `me`: `"points": "21"`. `rank` stays a number.
+- **Alternatives:** a JSON number, which showed 9007199254740993 points as 9007199254740992; both forms side by side.
+- **Consequences:** clients must parse the string. Event amounts are strings for the same reason.
+- **Source:** engineer.
+
+## Scoring semantics
+
+### 1. What are points based on?
+
+- **Context:** the assignment says "1 point for every 1 USD of a won bet".
+- **Decision:** `winAmount` converted to USD. `stake` is stored for audit only. A lost bet (`winAmount = 0`) gives 0 points.
+- **Alternatives:** net win (`winAmount − stake`), which the assignment does not mention and which needs a rule for wins
+  smaller than the stake; `stake`.
+- **Source:** engineer.
+
+### 21. From what total is a player ranked?
+
+- **Context:** 0.9 USD is 0 points, so ranking any total above 0 would show ranks with 0 points.
+- **Decision:** from 1 full point, `total_usd >= 1`, in `top` and in `me`.
+- **Alternatives:** any total above 0.
+- **Consequences:** fractions keep accumulating, so two wins of 0.5 USD rank a player, and a rollback can take the rank away
+  again. Among ranked players the exact total still decides.
+- **Source:** engineer.
+
+## Exchange rates
+
+### 4. How do rates work?
+
+- **Context:** rates come from config, and config changes between deployments.
+- **Decision:** config holds USD per unit as decimal strings. The applied rate and the resulting `win_usd` are stored on the bet.
+  A new bet in an unknown currency is dead-lettered.
+- **Rates are fixed for the tournament:** the first start records them in `tournament_rates`, and later starts must agree. A
+  recorded rate can be neither changed nor left out. A new currency can be added and is fixed from then on, so that its dead
+  letters can still be replayed. Values are compared as `numeric`, so `"1.080"` equals `"1.08"`.
+- **Alternatives:** converting with the current rate when reading, which rewrites history; 0 points for an unknown currency,
+  which hides lost points; unchecked config, which gives equal bets different points during a rolling deployment without
+  reconciliation noticing; versioned rates, which need a rate history; a closed set of currencies, which loses the bets in a
+  forgotten one.
+- **Consequences:** a rollback subtracts exactly what was added. A wrong rate cannot be corrected by config during the
+  tournament. The check runs at startup: an instance that still runs without a new currency dead-letters its bets, but never
+  applies another rate.
+- **Existing databases:** as for the window in entry 22, the next start records the configured rates. They are not compared with
+  the rates on stored bets, so the operator has to do that first:
+  `SELECT DISTINCT currency, rate_applied FROM bets WHERE rate_applied IS NOT NULL`. Two rates for one currency mean that the
+  totals are already inconsistent, and a person has to decide what to do.
+- **Source:** engineer. The two details below are agent proposals.
+- **USD:** its rate must be present and equal to 1, otherwise the app does not start. A wrong value would multiply every USD
+  win, and neither the constraints nor reconciliation could notice, because they trust the stored rate.
+- **Missing rates:** a bet that is already stored is recognised as a duplicate or conflict without a rate. This matters for an
+  instance that does not have a new currency yet.
+
+## Tournament boundaries
+
+### 5. Which bets belong to the tournament?
+
+- **Decision:** `TOURNAMENT_START <= settledAt < TOURNAMENT_END`. Others are acknowledged, logged as `out_of_window` and not
+  stored.
+- **Why:** they are valid events that do not concern this tournament. `settledAt` is used, not the arrival time, so a late
+  delivery still counts.
+- **Exception:** if a stored bet arrives again with a date outside the window, it is a `conflict`.
+- **Limitation:** if the copy outside the window comes first, it is ignored and the other copy is counted. The score is the
+  same in both orders, but only one of them reports the conflict.
+- **Source:** engineer. The exception is an agent proposal.
+
+### 22. What if the tournament dates change?
+
+- **Context:** a new tournament on the old database would add its points to the old totals, and reconciliation would find
+  nothing wrong.
+- **Decision:** the first start records the window in a one-row table. A start with other dates fails before it consumes
+  events.
+- **Alternatives:** relying on documentation; a `tournament_id` on all rows, which is needed for several tournaments per
+  database.
+- **Consequences:** the app needs the database to start. Dates cannot change during a tournament: bets outside the window are
+  not stored, so a wider window could not bring them back.
+- **Next tournament:** let the queue run empty, resolve the dead-letter queue, keep the database as the archive and start with a
+  new one. README.md has the steps. Events of old bets that arrive later cannot correct the old result: a settlement is ignored as
+  `out_of_window`, and a rollback becomes a tombstone in the new database.
+- **Existing databases:** a database created before migration `0002` gets an empty table, and the next start records the
+  configured window. Stop old instances first, and make sure that it is still the window of the stored bets; this is not
+  checked.
+- **Source:** agent proposal.
+
+## Idempotency
+
+### 6. How is an event counted exactly once?
+
+- **Context:** RabbitMQ delivers at least once.
+- **Decision:** `bets` is the source of truth with `bet_id` as the key. `player_scores` is a projection updated in the same
+  transaction. The message is acknowledged after the commit.
+- **Alternatives:** a table of processed message ids. It does not protect against a producer that publishes the same bet
+  twice.
+- **Consequences:** a crash between commit and ack leads to a redelivery, which finds the bet row and changes nothing.
+- **Source:** engineer.
+
+### 7. What if the same `betId` arrives with a different payload?
+
+- **Decision:** it is a conflict: logged and dead-lettered, and the first stored payload stays. A hash on the bet row detects
+  it.
+- **Alternatives:** ignoring it as a duplicate; overwriting. Either copy could be the wrong one, so a person has to decide.
+- **Consequences:** this is the one case where arrival order matters. The hash is taken after normalisation, so `"10.0"` and
+  `"10"`, or the same instant in another time zone, are equal. Timestamps have millisecond precision, and their year in UTC
+  must be 0001-9999.
+- **Source:** engineer.
+
+## Concurrent updates
+
+### 26. How do concurrent transactions stay correct?
+
+- **Context:** several consumers process events of the same bet and of the same player at the same time.
+- **Decision:** every transaction writes its `bets` row first and then the `player_scores` row. The unique `bet_id` makes
+  copies of one bet wait for each other. The total changes with an atomic `total_usd + x`, never with read-modify-write.
+- **Why `READ COMMITTED`:** after waiting for a concurrent transaction, the next statement must see its result. The level is
+  set explicitly, so a changed database default cannot break this.
+- **Consequences:** one lock order rules out deadlocks between events. Events of one player are serialised on that player's
+  row, which limits the throughput of a single very active player.
+- **Source:** engineer (atomic updates in one transaction); the isolation level is an agent proposal.
+
+## Rollback ordering
+
+### 8. What does `bet.rollback` look like?
+
+- **Decision:** `{ betId, rolledBackAt }`. The assignment does not define it, so this is an assumption.
+- **Why:** the bet row has everything else. `rolledBackAt` is needed for tie-breaking and audit.
+- **Source:** engineer.
+
+### 9. What if the rollback comes before the settled bet?
+
+- **Decision:** insert a tombstone: a row with status `rolled_back` and no details. The later `bet.settled` fills in the
+  details but keeps the status, so it adds no points.
+- **Alternatives:** requeueing until the bet arrives. It gives up at the delivery limit and then counts a cancelled bet.
+- **Consequences:** both orders end in the same state. The rollback first tries to insert the tombstone and only then updates a
+  settled bet. The insert waits for a concurrent `bet.settled`, so there is no gap in which neither statement sees it.
+- **Source:** engineer.
+
+### 23. How long are tombstones kept?
+
+- **Decision:** as long as the database, which means one tournament.
+- **Why:** a tombstone is the only thing that stops a later `bet.settled` from counting a cancelled bet, and the event contract
+  sets no maximum delivery delay.
+- **Alternatives:** deleting after a time limit, which is unsafe; filtering early, which is impossible because `bet.rollback`
+  has no `settledAt`.
+- **Consequences:** on a shared event stream, every rollback of a bet from outside the tournament leaves a small row. It does
+  not affect scores or ranks.
+- **Source:** agent proposal.
+
+## Retry and dead-letter policy
+
+### 10. What happens on failures?
+
+- **Context:** some errors can never succeed, others disappear when the database is back.
+- **Decision:** an invalid payload, an unknown currency or a conflict is dead-lettered at once. Other errors are redelivered
+  with a growing delay (5 s, 10 s, …) up to `x-delivery-limit` = 10, then dead-lettered. The delays are a feature of quorum
+  queues since RabbitMQ 4.3.
+- **Alternatives:** immediate requeue, which uses up the limit within milliseconds of a database outage; a separate retry queue
+  with a TTL, which is more topology to operate.
+- **Consequences:**
+  - The delays cover about 4.5 minutes of downtime. After a longer outage, messages must be replayed from the dead-letter
+    queue.
+  - Dead-lettering is `at-least-once`, and the dead-letter queue has no delivery limit: the default would drop a message that
+    was looked at too many times.
+  - The settings are queue arguments, so changing them needs the queue to be deleted and declared again. README.md has the steps
+    that lose no messages. In production they would be a broker policy.
+  - The app declares the queues before it listens, so it does not start without RabbitMQ. An outage while it runs affects only
+    the events.
+- **Source:** engineer (ack after commit, delivery limit, dead-lettering); the delayed retries are an agent proposal.
+
+### 27. How long may the app wait for the database?
+
+- **Context:** a lock held by someone else would block consumers without end. They occupy pool connections that HTTP requests need
+  too, and their messages stay unacknowledged.
+- **Decision:** connections of the app have a `lock_timeout` (3 s) and a `statement_timeout` (10 s), both configurable. A timeout
+  rolls the transaction back and is a temporary failure as in entry 10. `0` is refused, because it means "no limit".
+- **Not limited:** `pnpm migrate` and `pnpm reconcile`, which may take long. They use their own connections.
+- **Alternatives:** limits for the database role, which would also apply to administrative commands, because both use the same login
+  here; a separate pool for HTTP, which isolates the leaderboard but leaves consumers blocked.
+- **Consequences:** every timeout uses one delivery. A lock held for longer than the retries last (entry 10), for example by a very
+  long `reconcile --fix`, dead-letters events. The leaderboard answers 500 after a timeout. The server enforces the limits, so
+  they do not cover a dead network connection.
+- **Source:** engineer. The values are an agent proposal.
+
+## Leaderboard ordering
+
+### 11. How are ties ordered?
+
+- **Decision:** `total_usd DESC, last_changed_at ASC, player_id ASC`. Ranks are unique, and whoever reached the total first is
+  ahead.
+- **Detail:** `last_changed_at` is the latest event time among the events that count, not the time of processing. "Last
+  processed" would give different ranks for the same events and could not be rebuilt from `bets`.
+- **Rolled back bets:** a rolled back bet with a win above 0 counts for the time, although not for the total. So if it is settled
+  after its rollback, it adds no points but can still move `last_changed_at`. This is deliberate: both arrival orders must end in
+  the same state. Lost bets never change it.
+- **Cost:** among equal totals, a cancelled bet can move the player down. [Issue #2](https://github.com/risenxxx/betting-tournament/issues/2)
+  proposes to ignore rolled back bets completely.
+- **Source:** engineer.
+
+**Several rollbacks of one bet with different `rolledBackAt`** (engineer): the earliest one counts, because it is when the bet
+stopped counting. Repeating a cancellation later is a `duplicate` and cannot cost the player a rank. A rollback with an earlier
+time is `applied`, because it changes the stored bet. Points are subtracted once.
+
+- Latest wins, the rule before: also deterministic, but a repeated cancellation moved the player down although no score changed.
+- First processed wins, or dead-lettering the second one: ranks of tied players would depend on delivery order.
+- Cost of the choice: when an earlier rollback arrives after a later one, `last_changed_at` can move back. Only then it is
+  recomputed from the player's bets, under a lock on the score row. A partial index on `bets` supports this.
+- Existing databases: stop all instances of the old version first, because they still store the latest time. Times that are
+  already stored stay, because earlier ones were not kept. So a bet that was rolled back several times before the upgrade can
+  still cost its player a rank among equal totals.
+
+### 13. How is the position calculated?
+
+- **Context:** the endpoint returns the top 100 and the position of one player.
+- **Decision:** the top 100 is read from the index on the ordering columns. The position is the number of players ahead + 1.
+  Both queries use one `REPEATABLE READ` snapshot, so `me` cannot contradict `top`.
+- **Alternatives:** stored ranks, which change for many rows on every event; a window function over all players.
+- **Consequences:** for a player below the top 100, counting is linear in the rank.
+- **Measured** with `pnpm benchmark` on 2026-12-17: the whole service call, 200 sequential samples per row after 20 warm-up
+  calls, PostgreSQL 19.0 in a container with default settings and warm cache, Apple M3 Max. This is latency without concurrent
+  load.
+
+| Players   | Request                  | p50     | p95     | p99     |
+| --------- | ------------------------ | ------- | ------- | ------- |
+| 100,000   | top 100 + rank 100,000   | 8.5 ms  | 9.5 ms  | 10.1 ms |
+| 300,000   | top 100 + rank 300,000   | 22.9 ms | 25.4 ms | 26.7 ms |
+| 1,000,000 | top 100                  | 0.4 ms  | 0.7 ms  | 0.8 ms  |
+| 1,000,000 | top 100 + rank 500,000   | 37.2 ms | 41.1 ms | 42.1 ms |
+| 1,000,000 | top 100 + rank 1,000,000 | 71.7 ms | 78.8 ms | 80.3 ms |
+
+- **Source:** engineer.
+
+### 14. Why not a Redis sorted set?
+
+- **Decision:** not now. PostgreSQL with an index is enough for the top 100, a second store needs its own consistency story, and
+  sorted set scores are floats.
+- **Revisit when:** position queries take more than about 50 ms at p95, or reads compete with scoring writes. Redis would then be
+  a read cache, never the source of truth.
+- **Source:** engineer.
+
+### 15. Can `X-Player-Id` be trusted?
+
+- **Decision:** yes, only because the assignment says so. It is checked for format and nothing else.
+- **Consequences:** anyone can send any header. In production the player would come from a JWT verified at the gateway.
+- **Source:** engineer.
+
+## Reconciliation
+
+### 12. How do we know the projection is right?
+
+- **Decision:** `pnpm reconcile` compares it with `bets`; `--fix` rebuilds it. `CHECK` constraints refuse negative totals and a
+  `win_usd` that does not match the stored rate.
+- **Consequences:** the check is one statement and sees one snapshot. The rebuild blocks scoring writes while it runs, and the
+  leaderboard keeps showing the old rows until it commits. Reconciliation trusts `bets`, so it cannot find a wrong rate.
+- **Source:** engineer.
+
+## Operational limitations
+
+### 19. Who runs the migrations?
+
+- **Decision:** a one-off `migrate` service that the app waits for. There are no `down` migrations; mistakes are fixed with a new
+  one.
+- **Why:** several app instances should not migrate on startup, and the app does not need DDL rights.
+- **Limitation:** in the compose file both use the same PostgreSQL login. In production the app would get its own role that
+  cannot change the schema or delete from `bets`.
+- **Source:** agent proposal.
+
+Out of scope on purpose: authentication, Swagger UI, Kubernetes manifests, an outbox in the producer (it is a test tool),
+metrics, health endpoints and leaderboard pagination.
+
+## Open questions
+
+The assignment does not answer these. Each has the simplest safe choice and its alternatives. Changing one is a decision for a
+person.
+
+| Question                                              | Current choice                                                  | Alternatives                                                               |
+| ----------------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Are amounts strings or JSON numbers?                  | Strings only; numbers are dead-lettered                         | Accept numbers and take the risk of lost precision                         |
+| Does a rollback count after the tournament has ended? | Yes, always                                                     | Freeze results at the end, or after a grace period, before prizes are paid |
+| Can a rolled back bet be settled again?               | No: the same payload is a duplicate, a different one a conflict | A version number in the events                                             |
+| Can the dates change during a tournament?             | No                                                              | Allow a later end, if ignored bets can be sent again                       |
+| What do ids look like?                                | 1–64 characters of `A-Z a-z 0-9 . _ : -`                        | UUID only                                                                  |
+| Which rate applies: at settlement or at processing?   | One fixed rate per currency for the whole tournament            | A rate history looked up by `settledAt`                                    |
+| How are dead letters replayed?                        | By hand. They keep their routing key and reprocessing is safe   | A replay command, alerting on the queue length                             |
+| More than one tournament?                             | One per deployment                                              | A `tournaments` table and a `tournament_id` in the projection key          |
+
+## Development workflow
+
+### 16. Who reviews the code?
+
+Four different things are easily mixed up:
+
+| Kind                                                         | Status in this repository                                                             |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| Review by the engineer responsible for the implementation    | Done for the initial implementation and its tests. Required before every merge        |
+| Independent review by a second person                        | Not done. Nobody else has checked this code                                           |
+| Independent AI-assisted review, in a context of its own      | Claude Code agents and Codex reviewed the initial implementation. Findings are claims |
+| Automated verification: lint, types, tests, mutations, smoke | Runs in CI on every pull request                                                      |
+
+In a team, paths that move money (scoring, rollback, currency conversion, migrations) would need code-owner approval from a
+second person. Automated checks and AI reviews reduce the risk of its absence, but do not replace it.
+
+### 18. How is the code built without the Nest CLI?
+
+`swc` builds and `tsc` only checks types, because the Nest CLI brings its own TypeScript 6. Dependencies are injected with
+explicit `@Inject()`, so no decorator metadata is needed. TypeScript 7 has no JS API, so the `tsconfig.json` rewrite of Stryker
+is switched off in `stryker.config.json`.
+
+### 24. How are agents used?
+
+- **Decision:** two project agents and two skills, all native to Claude Code. `consistency-reviewer` can only read.
+  `test-engineer` derives expected results from the requirements. The main session judges their findings and fixes what is
+  confirmed. AGENTS.md holds the rules for any agent.
+- **Why:** an author tends to test what the code does instead of what it should do. Separate contexts keep the review and the
+  tests independent of the fix and of each other.
+- **Limits:** the reviewer's tool list is enforced. "Test files only" is enforced for edits by a hook, and is only an
+  instruction for shell commands. Neither is a security boundary.
+
+### 25. What decides that a change is good?
+
+- **The checks in CI** decide whether it can be merged. They give the same answer every time and cannot be argued with. An AI
+  review can miss a defect or report one that does not exist, so it is an addition, not a gate.
+- **The engineer** decides about requirements, business rules, contracts and the merge itself. An agent that finds an undefined
+  rule keeps the documented behaviour and asks.
+
+### How the workflow developed
+
+The engineer's brief fixed the data model, the main rules above and the guardrails. The code, tests and documents were written
+with Claude Code from that brief.
+
+The initial implementation focused on transactional correctness, event processing and reliable scoring. The engineer then
+reviewed it by hand and, in parallel, with other models. That led to nine findings and to the workflow in entry 24. A later
+review with Codex found no error in the totals, but gaps in the tests, the validation and the producer.
+
+One finding shows how it works. A bet that was already accepted was dead-lettered on redelivery if its currency had been removed
+from the rates. `consistency-reviewer` traced the sequence, and `test-engineer` independently wrote a test that failed with
+`no USD rate configured for currency "EUR"`. Then `settle` was changed to look for a stored bet before it rejects a missing rate.
+In the same round the reviewer also reported that tests contradicted the code. That was rejected: it had read the unfinished work
+of the other agent, and the skill now tells it to ignore that.
+
+After the implementation was published as a pull request, it went through two kinds of review there. CodeRabbit comments were
+checked against the code one by one: most were accepted, and one was rejected, because it would have made ranks depend on delivery
+order. The engineer's own review then changed two rules, the fixed exchange rates (entry 4) and the earliest rollback (entry 11),
+and added the time limits (entry 27). Where a comment left a business question open, the agent presented the options and the
+engineer chose.
+
+The agent ran on the engineer's machine and was started by hand after each round of comments. That was the simplest setup for a
+project of this size. The loop itself, from review comment to failing test, fix, independent review, CI and reply in the thread,
+does not depend on that: an implementation agent in the cloud could be triggered by the same comments. This repository shows the
+process, not such an automation.

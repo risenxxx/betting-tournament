@@ -1,0 +1,14 @@
+{
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "plugins": ["@stryker-mutator/vitest-runner"],
+  "testRunner": "vitest",
+  "tsconfigFile_comment": "Stryker rewrites tsconfig.json through the TypeScript JS API, which TypeScript 7 does not have. Nothing here needs the rewrite, so it points to a file that does not exist.",
+  "tsconfigFile": "tsconfig.skip.json",
+  "vitest": { "configFile": "vitest.stryker.config.ts" },
+  "mutate": ["src/scoring/**/*.ts"],
+  "coverageAnalysis": "perTest",
+  "concurrency": 2,
+  "timeoutMS": 20000,
+  "reporters": ["clear-text", "progress", "html"],
+  "thresholds": { "high": 98, "low": 95, "break": 95 }
+}

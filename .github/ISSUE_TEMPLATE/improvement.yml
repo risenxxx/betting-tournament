@@ -1,0 +1,30 @@
+name: Improvement
+description: A change that is not a defect, for example reliability, performance or tests
+labels: [enhancement]
+body:
+  - type: textarea
+    id: limitation
+    attributes:
+      label: Current limitation
+    validations: { required: true }
+  - type: textarea
+    id: direction
+    attributes:
+      label: Proposed direction
+      description: Say what is decided and what still needs a decision
+    validations: { required: true }
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Constraints
+      description: Invariants, contracts and scope that must not change
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+    validations: { required: true }
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Measurements
+      description: Numbers with the conditions they were measured under, if there are any

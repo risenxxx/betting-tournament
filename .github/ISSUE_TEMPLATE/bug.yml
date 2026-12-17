@@ -1,0 +1,38 @@
+name: Bug
+description: The service does something other than the assignment or the documentation says
+labels: [bug]
+body:
+  - type: textarea
+    id: context
+    attributes:
+      label: Context
+      description: Affected component, commit, and the requirement or DECISIONS.md entry
+    validations: { required: true }
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: The shortest sequence of events, configuration or commands
+    validations: { required: true }
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations: { required: true }
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+    validations: { required: true }
+  - type: textarea
+    id: impact
+    attributes:
+      label: Business impact
+      description: For example wrong totals, wrong ranks, lost events or downtime
+    validations: { required: true }
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Checkable statements, including the regression test
+    validations: { required: true }
