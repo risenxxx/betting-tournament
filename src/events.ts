@@ -1,0 +1,66 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
+
+/** An event that can never succeed. It is dead-lettered without retries. */
+export class RejectedEventError extends Error {}
+
+const Id = z.string().regex(/^[A-Za-z0-9._:-]{1,64}$/, 'must be 1-64 characters of A-Z a-z 0-9 . _ : -');
+
+export const PlayerId = Id;
+export const Currency = z.string().regex(/^[A-Z0-9]{3,10}$/, 'must be an upper-case currency code');
+
+/**
+ * Money stays a string from the queue to PostgreSQL. Trailing zeros are dropped, so that
+ * "10.50" and "10.5" are the same payload when a producer re-serialises an event.
+ */
+export const Decimal = z
+  .string()
+  .regex(/^(0|[1-9]\d{0,17})(\.\d{1,18})?$/, 'must be a non-negative decimal string')
+  .transform((value) => (value.includes('.') ? value.replace(/\.?0+$/, '') : value));
+
+/**
+ * Any UTC offset is accepted; the result is always UTC with millisecond precision. In UTC the year must be
+ * 0001-9999: JavaScript writes other years in a form that PostgreSQL rejects on every retry.
+ */
+export const Timestamp = z.iso
+  .datetime({ offset: true })
+  .transform((value) => new Date(value).toISOString())
+  .refine((value) => /^(?!0000)\d{4}-/.test(value), 'must be between the years 0001 and 9999 in UTC');
+
+export const BetSettled = z.object({
+  betId: Id,
+  playerId: PlayerId,
+  currency: Currency,
+  stake: Decimal,
+  winAmount: Decimal,
+  settledAt: Timestamp,
+});
+export type BetSettled = z.output<typeof BetSettled>;
+
+export const BetRollback = z.object({ betId: Id, rolledBackAt: Timestamp });
+export type BetRollback = z.output<typeof BetRollback>;
+
+export type BetEvent = { type: 'bet.settled'; data: BetSettled } | { type: 'bet.rollback'; data: BetRollback };
+
+export function parseBetEvent(type: string, body: unknown): BetEvent {
+  switch (type) {
+    case 'bet.settled':
+      return { type, data: parse(BetSettled, body) };
+    case 'bet.rollback':
+      return { type, data: parse(BetRollback, body) };
+    default:
+      throw new RejectedEventError(`unknown event type "${type}"`);
+  }
+}
+
+function parse<T extends z.ZodType>(schema: T, body: unknown): z.output<T> {
+  const result = schema.safeParse(body);
+  if (!result.success) throw new RejectedEventError(z.prettifyError(result.error));
+  return result.data;
+}
+
+/** Identifies the content of a settled bet. The field order is fixed: stored hashes depend on it. */
+export function payloadHash(event: BetSettled): string {
+  const fields = [event.betId, event.playerId, event.currency, event.stake, event.winAmount, event.settledAt];
+  return createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+}
