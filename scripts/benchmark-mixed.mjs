@@ -327,7 +327,13 @@ const sameTop = (top, expected) =>
 
 /** What every answer must fulfil while scores change. Cheap, and done after the latency is taken. */
 function isPlausible(text, playerId, options) {
-  const { top, me } = JSON.parse(text);
+  try {
+    return hasPlausibleRanks(JSON.parse(text), playerId, options);
+  } catch {
+    return false; // not JSON, or without the expected fields
+  }
+}
+function hasPlausibleRanks({ top, me }, playerId, options) {
   if (top.length !== Math.min(100, options.players)) return false;
   for (const [index, row] of top.entries()) {
     if (row.rank !== index + 1) return false;
