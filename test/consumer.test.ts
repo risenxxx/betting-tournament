@@ -198,6 +198,23 @@ describe('infrastructure failures', () => {
     }
   });
 
+  // DECISIONS 10: without the delays, a short outage would use up the delivery limit within milliseconds.
+  it('waits longer before every retry', async () => {
+    await breakScores();
+    try {
+      await harness.publish('bet.settled', settled());
+      await harness.nextDeadLetter();
+    } finally {
+      await repairScores();
+    }
+    const times = harness.log.map((line) => line.time);
+    expect(times).toHaveLength(4);
+    // The broker waits 100, 200 and 300 ms. Only lower bounds, with a margin for its timer: a slow machine is later.
+    for (const [index, minimum] of [80, 160, 240].entries()) {
+      expect(times[index + 1]! - times[index]!).toBeGreaterThanOrEqual(minimum);
+    }
+  });
+
   it('gets a message again if the connection is lost before the commit', async () => {
     await withScoresLocked(db, async () => {
       await harness.publish('bet.settled', settled());
