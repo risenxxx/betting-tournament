@@ -154,8 +154,8 @@ new currency can be added at any time and is fixed from then on.
 - `consumer.test.ts`: the whole path through the queue, with dead-lettering, a broken database and a lost connection.
 - `redelivery.test.ts`: a connection lost after the commit and before the acknowledgement.
 - `leaderboard.test.ts`: the endpoint, ties, positions below 100.
-- `property.test.ts`: random streams of settles and rollbacks with copies, shuffled and processed by three app instances,
-  compared with an in-memory model.
+- `property.test.ts`: random sets of settles and rollbacks in two orders and with extra copies, processed by three app instances,
+  then delivered again and rebuilt. Bets, scores and leaderboard must always equal an in-memory model.
 - `events.test.ts`: schemas, payload hash and configuration.
 - `upgrade.test.ts`: the migration of a database that was filled by an earlier version.
 - `timeouts.test.ts`: time limits of the app, with a conflicting lock.
