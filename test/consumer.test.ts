@@ -199,7 +199,7 @@ describe('infrastructure failures', () => {
   });
 
   // DECISIONS 10: without the delays, a short outage would use up the delivery limit within milliseconds.
-  it('waits longer before every retry', async () => {
+  it('waits at least the configured time before every retry', async () => {
     await breakScores();
     try {
       await harness.publish('bet.settled', settled());

@@ -609,14 +609,16 @@ describe('one tournament per database', () => {
         starts.push(claimDatabase(db, withRates({ ...config.USD_RATES, GBP: '1.27' })));
         await waitForBlockedQueries(db, 1);
         starts.push(claimDatabase(db, withRates({ ...config.USD_RATES, CAD: '0.73' })));
-        // The second start either finishes or waits for the first one.
-        await Promise.race([Promise.allSettled([starts[1]]), waitForBlockedQueries(db, 2)]);
+        await waitForBlockedQueries(db, 2); // the second start waits for the first one
       } finally {
         await blocker.rollback().execute();
         results = await Promise.allSettled(starts);
       }
-      expect(results.map((result) => result.status).toSorted()).toEqual(['fulfilled', 'rejected']);
-      expect(await recordedRates()).toHaveLength(4);
+      expect(results).toMatchObject([
+        { status: 'fulfilled' },
+        { status: 'rejected', reason: { message: expect.stringContaining('GBP is 1.27, configured: none') } },
+      ]);
+      expect((await recordedRates()).map((rate) => rate.currency)).toEqual(['EUR', 'GBP', 'JPY', 'USD']);
     } finally {
       await sql`DROP FUNCTION wait_at_commit CASCADE`.execute(db);
     }
