@@ -152,6 +152,7 @@ new currency can be added at any time and is fixed from then on.
 
 - `scoring.test.ts`: scoring rules, races, constraints and reconciliation on PostgreSQL. Stryker uses this file.
 - `consumer.test.ts`: the whole path through the queue, with dead-lettering, a broken database and a lost connection.
+- `redelivery.test.ts`: a connection lost after the commit and before the acknowledgement.
 - `leaderboard.test.ts`: the endpoint, ties, positions below 100.
 - `property.test.ts`: random streams of settles and rollbacks with copies, shuffled and processed by three app instances,
   compared with an in-memory model.
