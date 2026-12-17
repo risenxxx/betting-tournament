@@ -93,7 +93,7 @@ Every processed event produces one JSON log line with `event`, `betId`, `playerI
 - **Any order.** A rollback that arrives before its bet leaves a tombstone, and the later bet adds no points. Only conflicting
   payloads for one `betId` depend on order: the first one stored wins, and the other is dead-lettered.
 - **Consistent leaderboard.** `top` and `me` come from one snapshot. The order is total, then who reached it first, then player
-  id, so ranks are unique.
+  id, so ranks are unique. Rolled back bets have no influence.
 - **Rebuildable scores.** Each bet keeps its rate, `win_usd` and status. `pnpm reconcile` compares `player_scores` with them,
   `--fix` rebuilds it, and both are safe while events are processed.
 
@@ -105,7 +105,8 @@ The assignment leaves these open. Reasons and alternatives are in [DECISIONS.md]
 - `bet.rollback` is `{ betId, rolledBackAt }`.
 - USD rates are fixed for the whole tournament; only new currencies can be added. The applied rate is stored on the bet. A new
   bet without a rate is dead-lettered.
-- If one bet is rolled back several times, the earliest `rolledBackAt` counts.
+- A rolled back bet counts as if it had never been placed, for points and for ties. `rolledBackAt` is stored for audit only; of
+  several rollbacks of one bet, the earliest is kept.
 - A bet belongs to the tournament by its `settledAt`, however late it arrives.
 - Players are ranked from 1 full point. Smaller wins still add up.
 - A rollback counts even after the end of the tournament. Results are never frozen.
@@ -216,6 +217,14 @@ messages that wait for a delayed retry.
 5. Stop the app and keep the database as the archive.
 6. Set the new `DATABASE_URL`, `TOURNAMENT_START` and `TOURNAMENT_END`. This is also the only moment when rates in `USD_RATES` can
    change. Create and migrate the new database, start the app and then the producers.
+
+### Updating to the current tie-break rule
+
+Databases from before migration `0005` contain times of rolled back bets in `player_scores`. To apply the current rule to them:
+
+1. Stop all instances of the app. Old ones would keep writing by the old rule. Events wait in the queue.
+2. Run `pnpm migrate`, then `pnpm reconcile --fix`. Totals do not change, but players with equal totals can change places.
+3. Start the new version.
 
 ### Changing `DELIVERY_LIMIT` or `RETRY_DELAY_MS`
 

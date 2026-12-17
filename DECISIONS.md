@@ -156,7 +156,7 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
 ### 8. What does `bet.rollback` look like?
 
 - **Decision:** `{ betId, rolledBackAt }`. The assignment does not define it, so this is an assumption.
-- **Why:** the bet row has everything else. `rolledBackAt` is needed for tie-breaking and audit.
+- **Why:** the bet row has everything else. `rolledBackAt` is stored for audit.
 - **Source:** engineer.
 
 ### 9. What if the rollback comes before the settled bet?
@@ -220,26 +220,27 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
 
 - **Decision:** `total_usd DESC, last_changed_at ASC, player_id ASC`. Ranks are unique, and whoever reached the total first is
   ahead.
-- **Detail:** `last_changed_at` is the latest event time among the events that count, not the time of processing. "Last
-  processed" would give different ranks for the same events and could not be rebuilt from `bets`.
-- **Rolled back bets:** a rolled back bet with a win above 0 counts for the time, although not for the total. So if it is settled
-  after its rollback, it adds no points but can still move `last_changed_at`. This is deliberate: both arrival orders must end in
-  the same state. Lost bets never change it.
-- **Cost:** among equal totals, a cancelled bet can move the player down. [Issue #2](https://github.com/risenxxx/betting-tournament/issues/2)
-  proposes to ignore rolled back bets completely.
-- **Source:** engineer.
+- **Detail:** `last_changed_at` is the latest `settledAt` among the active winning bets: settled, not rolled back, with a win
+  above 0. It is not the time of processing, which would give different ranks for the same events and could not be rebuilt from
+  `bets`.
+- **Rolled back bets** have no effect on points or ties, as if they had never been placed. The time of a player can therefore
+  move back. A player without an active winning bet has no row in `player_scores`.
+- **Alternatives:** counting the time of a rolled back bet, the rule before
+  [issue #2](https://github.com/risenxxx/betting-tournament/issues/2): also deterministic, but a cancelled bet could cost the
+  player a rank among equal totals. Ignoring it only when the rollback comes first: ranks would depend on delivery order.
+- **Consequences:** every rollback of a winning bet looks up the latest remaining one, under a lock on the score row. If there is
+  none, it deletes the row; a settlement that arrives meanwhile waits for the commit and inserts the row again. The index of
+  migration `0005` makes the lookup independent of the number of bets: for a player with 100,000 bets it took 59 ms with the
+  index of `0004`, which had to read all of them, and 0.05 ms with the new one (`EXPLAIN ANALYZE`, 1,000,000 bets, PostgreSQL
+  19.0).
+- **Existing databases:** stored times follow the old rule until the projection is rebuilt. README.md, "Updating to the current
+  tie-break rule", has the steps.
+- **Source:** engineer. The index is an agent proposal.
 
-**Several rollbacks of one bet with different `rolledBackAt`** (engineer): the earliest one counts, because it is when the bet
-stopped counting. Repeating a cancellation later is a `duplicate` and cannot cost the player a rank. A rollback with an earlier
-time is `applied`, because it changes the stored bet. Points are subtracted once.
-
-- Latest wins, the rule before: also deterministic, but a repeated cancellation moved the player down although no score changed.
-- First processed wins, or dead-lettering the second one: ranks of tied players would depend on delivery order.
-- Cost of the choice: when an earlier rollback arrives after a later one, `last_changed_at` can move back. Only then it is
-  recomputed from the player's bets, under a lock on the score row. A partial index on `bets` supports this.
-- Existing databases: stop all instances of the old version first, because they still store the latest time. Times that are
-  already stored stay, because earlier ones were not kept. So a bet that was rolled back several times before the upgrade can
-  still cost its player a rank among equal totals.
+**Several rollbacks of one bet with different `rolledBackAt`** (engineer): the earliest one is stored, because it is when the bet
+stopped counting. It is for audit only and does not affect points or ranks. A repeated or later one is a `duplicate`. An earlier
+one is `applied`, because it changes the stored bet. First processed wins was rejected, because the stored bet would depend on
+delivery order. Times that were stored before this rule stay, because earlier ones were not kept.
 
 ### 13. How is the position calculated?
 
