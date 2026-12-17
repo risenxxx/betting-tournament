@@ -6,8 +6,6 @@
   "env": { "node": true },
   "ignorePatterns": ["dist", "reports", ".stryker-tmp"],
   "rules": {
-    // A NestJS module is a class that carries only its decorator.
-    "typescript/no-extraneous-class": ["error", { "allowWithDecorator": true }],
     "no-await-in-loop": "off",
     "import/no-named-as-default-member": "off",
     // NestJS declares its option types as classes and expects object literals.

@@ -1,7 +1,7 @@
-import { NestFactory } from '@nestjs/core';
-import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
-import { AppModule } from './app.module.ts';
+import { createApp } from './app.ts';
+import { Env, loadEnv } from './config.ts';
 
-const app = await NestFactory.create<NestFastifyApplication>(AppModule, new FastifyAdapter());
+const config = loadEnv(Env);
+const app = await createApp(config);
 app.enableShutdownHooks();
-await app.listen(process.env['PORT'] ?? 3000, '0.0.0.0');
+await app.listen(config.PORT, '0.0.0.0');
