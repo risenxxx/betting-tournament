@@ -156,6 +156,7 @@ new currency can be added at any time and is fixed from then on.
 - `property.test.ts`: random streams of settles and rollbacks with copies, shuffled and processed by three app instances,
   compared with an in-memory model.
 - `events.test.ts`: schemas, payload hash and configuration.
+- `upgrade.test.ts`: the migration of a database that was filled by an earlier version.
 - `timeouts.test.ts`: time limits of the app, with a conflicting lock.
 - `producer.test.ts`: bet ids of a producer run.
 - `guard.test.ts`: the hook that blocks force pushes by coding agents.
@@ -220,11 +221,15 @@ messages that wait for a delayed retry.
 
 ### Updating to the current tie-break rule
 
-Databases from before migration `0005` contain times of rolled back bets in `player_scores`. To apply the current rule to them:
+Older databases contain times of rolled back bets in `player_scores`. Migration `0006` rebuilds the table once. Totals do not
+change, but players with equal totals can change places.
 
-1. Stop all instances of the app. Old ones would keep writing by the old rule. Events wait in the queue.
-2. Run `pnpm migrate`, then `pnpm reconcile --fix`. Totals do not change, but players with equal totals can change places.
-3. Start the new version.
+With this compose file, `docker compose up --build` does everything: it stops the old app before it migrates. Elsewhere:
+
+1. Stop all instances of the app. An old one that still runs after the migration would write by the old rule again. Events wait in
+   the queue.
+2. Optional: run `pnpm reconcile` of the old version. The rebuild repairs mismatches of any other origin too, without a report.
+3. Run `pnpm migrate`, then start the new version. If an old instance did run in between, `pnpm reconcile --fix` repairs it.
 
 This does not change `bets`. A bet that was rolled back several times while the latest time still won keeps that time, because
 earlier ones were not stored. It affects the audit data only.

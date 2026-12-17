@@ -234,9 +234,16 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   index of `0004`, which had to read all of them, and 0.05 ms with the new one (`EXPLAIN ANALYZE`, 1,000,000 bets, PostgreSQL
   19.0). Entries of bets that were just rolled back stay in the index until PostgreSQL cleans them up. Right after one statement
   had rolled back the latest 99,999 bets of a player, the first lookup took 8 ms, the second 0.3 ms.
-- **Existing databases:** stored times follow the old rule until the projection is rebuilt. README.md, "Updating to the current
-  tie-break rule", has the steps.
-- **Source:** engineer. The index is an agent proposal.
+- **Existing databases:** migration `0006` rebuilds `player_scores` once, so that the new version cannot serve ranks of the old
+  rule unnoticed. It runs in one transaction with the new index, before the app starts, and blocks scoring writes meanwhile:
+  together 7 s for 5,000,000 bets of 1,000,000 players (PostgreSQL 19.0 in a container, Apple M3 Max).
+  - A version of the projection that the app checks at startup was rejected. Refusing to start needs a manual step and leaves the
+    service down until someone does it. Rebuilding at startup needs its own exception from the time limits of entry 27, and delays
+    the first start. Both add a state that every later version has to maintain.
+  - A rebuild at every start was rejected: its cost grows with the number of bets, for something that is needed once.
+  - Remaining gap: an old instance that still runs after the migration writes by the old rule. No alternative above prevents this,
+    because old versions do not know about a check. README.md, "Updating to the current tie-break rule", has the steps.
+- **Source:** engineer. The index and the form of the upgrade are agent proposals.
 
 **Several rollbacks of one bet with different `rolledBackAt`** (engineer): the earliest one is stored, because it is when the bet
 stopped counting. It is for audit only and does not affect points or ranks. A repeated or later one is a `duplicate`. An earlier
