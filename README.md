@@ -178,6 +178,11 @@ The skills are for [Claude Code](https://code.claude.com); nothing else in the r
 - The position of a player below the top 100 takes time linear in the rank. Latency was measured without concurrent load only.
 - `X-Player-Id` is trusted, as the assignment requires. There is no authentication, and there are no metrics or health endpoints.
 
+### Where the settings are
+
+The containers read their settings from `docker-compose.yml`. `.env` is only for the `pnpm` commands on the host. Change both, and
+run the commands against the same database.
+
 ### Letting the queue run empty
 
 Both procedures below need an empty queue `tournament.bet-events`. Stop the producers and keep the app running with its current
@@ -197,8 +202,11 @@ messages that wait for a delayed retry.
    what should count. In the new database an old bet would be ignored as `out_of_window`, and the old result would stay wrong.
    Invalid and conflicting events are dead-lettered again; a person decides about them.
 3. Replayed events are back in the queue, so let it run empty again. Repeat step 2 for new dead letters that should count.
-4. Run `pnpm reconcile`, stop the app and keep the database as the archive.
-5. Start with a new database and the new dates, then start the producers.
+4. Run `pnpm reconcile`. If it reports mismatches, find the cause, run `pnpm reconcile --fix` and check again. Continue only with
+   0 mismatches.
+5. Stop the app and keep the database as the archive.
+6. Set the new `DATABASE_URL`, `TOURNAMENT_START` and `TOURNAMENT_END`, create and migrate the new database, start the app and then
+   the producers.
 
 ### Changing `DELIVERY_LIMIT` or `RETRY_DELAY_MS`
 
