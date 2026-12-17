@@ -316,14 +316,15 @@ async function verifyLeaderboard(url, options, bets) {
     const expected = ranking[rank - 1];
     if (expected === undefined) continue; // fewer players than that
     const response = await fetch(url, { headers: { 'x-player-id': expected.playerId } });
-    const body = response.ok ? await response.json() : {};
-    const matches = body.me?.rank === rank && body.me.points === expected.points && sameTop(body.top, top);
+    const body = response.ok ? await response.json().catch(() => null) : null;
+    const matches = body?.me?.rank === rank && body.me.points === expected.points && sameTop(body.top, top);
     if (!matches) wrong += 1;
   }
   return wrong;
 }
 const sameTop = (top, expected) =>
-  JSON.stringify(top?.map(({ rank, playerId, points }) => ({ rank, playerId, points }))) === expected;
+  Array.isArray(top) &&
+  JSON.stringify(top.map(({ rank, playerId, points }) => ({ rank, playerId, points }))) === expected;
 
 /** What every answer must fulfil while scores change. Cheap, and done after the latency is taken. */
 function isPlausible(text, playerId, options) {
