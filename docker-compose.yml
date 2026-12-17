@@ -1,0 +1,59 @@
+x-app: &app
+  image: betting-tournament
+  build: .
+  environment:
+    DATABASE_URL: postgres://tournament:tournament@postgres:5432/tournament
+    RABBITMQ_URL: amqp://tournament:tournament@rabbitmq:5672
+    PORT: 3000
+    PREFETCH: 10
+    DELIVERY_LIMIT: 10
+    RETRY_DELAY_MS: 5000
+    TOURNAMENT_START: '2026-12-01T00:00:00Z'
+    TOURNAMENT_END: '2027-12-01T00:00:00Z'
+    USD_RATES: '{"USD":"1","EUR":"1.08","GBP":"1.27","JPY":"0.0067"}'
+
+services:
+  app:
+    <<: *app
+    ports: ['127.0.0.1:3000:3000']
+    restart: on-failure
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      rabbitmq: { condition: service_healthy }
+
+  migrate:
+    <<: *app
+    command: ['node', 'dist/cli/migrate.js']
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  postgres:
+    image: postgres:19.0-alpine3.25
+    environment:
+      POSTGRES_USER: tournament
+      POSTGRES_PASSWORD: tournament
+    ports: ['127.0.0.1:5432:5432']
+    volumes: ['postgres-data:/var/lib/postgresql']
+    healthcheck:
+      # Over TCP: the temporary server of the init scripts listens on the socket only.
+      test: ['CMD', 'pg_isready', '--host=127.0.0.1', '--username=tournament']
+      interval: 2s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:4.4.2-management-alpine
+    hostname: rabbitmq # the data directory is named after the host
+    environment:
+      RABBITMQ_DEFAULT_USER: tournament
+      RABBITMQ_DEFAULT_PASS: tournament
+    ports: ['127.0.0.1:5672:5672', '127.0.0.1:15672:15672']
+    volumes: ['rabbitmq-data:/var/lib/rabbitmq']
+    healthcheck:
+      test: ['CMD', 'rabbitmq-diagnostics', '-q', 'check_port_connectivity']
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+volumes:
+  postgres-data:
+  rabbitmq-data:
