@@ -414,7 +414,7 @@ function explainSummary(samples) {
         50,
       );
     return {
-      position: list[0].position,
+      position_at_start: list[0].position,
       samples: list.length,
       ms: round(middle('ms')),
       index_entries: middle('entries'),
@@ -662,8 +662,10 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
   const explainer = async () => {
     const representative = representativePlayers(options);
     await sleep(startedAt + options.warmup * 1_000 - now());
-    while (now() < startedAt + seconds * 1_000 && !sampling.signal.aborted) {
+    const isOver = () => now() >= startedAt + seconds * 1_000 || sampling.signal.aborted;
+    while (!isOver()) {
       for (const { position, playerId } of representative) {
+        if (isOver()) return;
         explained.push({ at: now() - startedAt, position, ...(await explainPosition(db, playerId)) });
       }
       await sleep(EXPLAIN_PAUSE_MS);

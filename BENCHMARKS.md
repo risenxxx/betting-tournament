@@ -76,16 +76,16 @@ In every run, the app answered the requested number of requests per second (100,
 
 #### The position query alone
 
-`--explain` ran in separate runs, one per version and profile, because it adds load itself. While events were processed, it explained the query of the app for players at fixed positions. Medians of 35-44 samples:
+`--explain` ran in separate runs, one per version and profile, because it adds load itself. While events were processed, it explained the query of the app for the same players all the time. The table has their positions at the start, which change only a little during a run. Medians of 35-44 samples:
 
-| Profile      |  Position | Time: before |   after | Heap fetches: before |   after |
-| ------------ | --------: | -----------: | ------: | -------------------: | ------: |
-| `mixed`      |    50,000 |      12.9 ms | 11.2 ms |               50,050 |  50,053 |
-| `mixed`      |   100,000 |      25.9 ms | 22.9 ms |              100,009 | 100,008 |
-| `contention` |   150,000 |      48.2 ms | 41.8 ms |              149,738 | 148,615 |
-| `contention` |   300,000 |      93.8 ms | 88.3 ms |              299,402 | 296,950 |
-| `large`      |   500,000 |      90.4 ms | 41.7 ms |              180,559 |  72,090 |
-| `large`      | 1,000,000 |     185.2 ms | 84.1 ms |              363,306 | 144,747 |
+| Profile      | Position at the start | Time: before |   after | Heap fetches: before |   after |
+| ------------ | --------------------: | -----------: | ------: | -------------------: | ------: |
+| `mixed`      |                50,000 |      12.9 ms | 11.2 ms |               50,050 |  50,053 |
+| `mixed`      |               100,000 |      25.9 ms | 22.9 ms |              100,009 | 100,008 |
+| `contention` |               150,000 |      48.2 ms | 41.8 ms |              149,738 | 148,615 |
+| `contention` |               300,000 |      93.8 ms | 88.3 ms |              299,402 | 296,950 |
+| `large`      |               500,000 |      90.4 ms | 41.7 ms |              180,559 |  72,090 |
+| `large`      |             1,000,000 |     185.2 ms | 84.1 ms |              363,306 | 144,747 |
 
 All scans were index-only scans and read one entry per player ahead, before and after. So the cost per player fell, not the number of players that are counted. In `mixed` and `contention` only the cheaper condition helps: the heap fetches are the same. In `large`, the earlier `VACUUM` also avoids 60% of them.
 
@@ -135,7 +135,7 @@ DECISIONS.md, entry 14, names a limit of about 50 ms at p95 for position queries
 - **Load.** About 80% settlements (a fifth of them lost), 15% rollbacks and 5% copies, with a fixed seed. 20% of the requests ask for one of the last 100 players, the others mostly for a random one, some without a player. The first 10 s are warm-up and not measured.
 - **Correctness.** After each run, every bet and every total is compared with a model that counts in integers, every event must have its outcome in the log exactly once per delivery, the dead-letter queue must be empty and reconciliation must find nothing. Reconciliation alone is not enough: it does not notice an event that is missing in both tables.
 - **Answers.** Under load, every answer must be plausible: size and order of the top, and a position that fits. When the load has ended, the whole top and the positions of about 100 players are compared with the model. An implausible answer under load or a wrong one afterwards fails the run. A position that is wrong but plausible can go unnoticed under load, because the exact one changes all the time. This check was added after the runs of the first table.
-- **Explain.** `--explain` takes the SQL from the code of the app and runs `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` for players at 1%, 25%, 50% and 100% of the ranking, every 2 s during the measured phase. It adds load, so its runs are not used for latency.
+- **Explain.** `--explain` takes the SQL from the code of the app and runs `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` for the players who were at 1%, 25%, 50% and 100% of the ranking at the start, every 2 s during the measured phase. It adds load, so its runs are not used for latency.
 - **Failed load.** Errors and timeouts are a result and are reported. A run in which no request or no event got through is marked as failed, and the command exits with an error.
 
 ## Environment
