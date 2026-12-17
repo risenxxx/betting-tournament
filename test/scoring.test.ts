@@ -3,6 +3,7 @@ import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { Env } from '../src/config.ts';
 import { BetRollback, BetSettled, RejectedEventError } from '../src/events.ts';
 import { findMismatches, rebuildScores } from '../src/scoring/reconcile.ts';
+import type { Db } from '../src/db/database.ts';
 import { ScoringService } from '../src/scoring/scoring.service.ts';
 import { claimDatabase } from '../src/scoring/tournament.ts';
 import {
@@ -10,12 +11,14 @@ import {
   bet,
   config,
   connect,
+  finishAll,
   permutations,
   rollback,
   scores,
   settled,
   truncate,
   waitForBlockedQueries,
+  whileBlocked,
   withScoresLocked,
 } from './support/fixtures.ts';
 
@@ -318,8 +321,7 @@ describe('rollback', () => {
     await scoring.settle(settled({ betId: 'kept' }));
     await scoring.settle(settled({ settledAt: at(50) }));
     // Stands for a `settle` that has written both rows and has not committed yet.
-    const settling = await db.startTransaction().execute();
-    try {
+    const writeBoth = async (settling: Db) => {
       await settling
         .insertInto('bets')
         .values({
@@ -336,13 +338,13 @@ describe('rollback', () => {
         })
         .execute();
       await settling.updateTable('player_scores').set({ total_usd: '30' }).execute();
-      const rollingBack = scoring.rollback(rollback());
+    };
+    await whileBlocked(db, writeBoth, async (start, settling) => {
+      const rollingBack = start(scoring.rollback(rollback()));
       await waitForBlockedQueries(db, 1);
       await settling.commit().execute();
       expect(await rollingBack).toMatchObject({ outcome: 'applied' });
-    } finally {
-      if (!settling.isCommitted) await settling.rollback().execute();
-    }
+    });
     await expectScore('20', at(40));
   });
 
@@ -358,7 +360,7 @@ describe('rollback', () => {
   it('converges when different rollbacks and the bet are processed in parallel', async () => {
     await scoring.settle(settled({ betId: 'kept' }));
     const rollbacks = [5, 90, 40, 70].map((second) => scoring.rollback(rollback({ rolledBackAt: at(second) })));
-    await Promise.all([...rollbacks, scoring.settle(settled())]);
+    await finishAll<unknown>([...rollbacks, scoring.settle(settled())]);
     expect(await bet(db)).toMatchObject({ status: 'rolled_back', rolled_back_at: new Date(at(5)) });
     await expectScore('10', at(0));
   });
@@ -426,10 +428,10 @@ describe('rollback before settle', () => {
 describe('concurrency', () => {
   it('does not lose a rollback that arrives while its bet is being settled', async () => {
     // Hold the settle transaction open between its writes to `bets` and `player_scores`.
-    const [settling, rollingBack] = await withScoresLocked(db, async () => {
-      const first = scoring.settle(settled());
+    const [settling, rollingBack] = await withScoresLocked(db, async (start) => {
+      const first = start(scoring.settle(settled()));
       await waitForBlockedQueries(db, 1);
-      const second = scoring.rollback(rollback());
+      const second = start(scoring.rollback(rollback()));
       await waitForBlockedQueries(db, 2);
       return [first, second] as const;
     });
@@ -467,24 +469,22 @@ describe('concurrency', () => {
     for (const event of bets) await scoring.settle(event);
 
     // A row lock and not a table lock: the first rollback already has its table lock when the rebuild asks for one.
-    const blocker = await db.startTransaction().execute();
-    const pending: Promise<unknown>[] = [];
-    try {
-      await blocker.selectFrom('player_scores').select('player_id').forUpdate().execute();
-      for (const start of work) {
-        pending.push(start());
-        await waitForBlockedQueries(db, pending.length);
+    const lockRow = (blocker: Db) => blocker.selectFrom('player_scores').select('player_id').forUpdate().execute();
+    const pending = await whileBlocked(db, lockRow, async (start) => {
+      const operations: Promise<unknown>[] = [];
+      for (const operation of work) {
+        operations.push(start<unknown>(operation()));
+        await waitForBlockedQueries(db, operations.length);
       }
-    } finally {
-      await blocker.rollback().execute();
-    }
+      return operations;
+    });
     await Promise.all(pending);
     expect(await scores(db)).toEqual(expected);
     expect(await findMismatches(db)).toEqual([]);
   });
 
   it('counts parallel copies once and parallel bets all', async () => {
-    const copies = await Promise.all(Array.from({ length: 10 }, () => scoring.settle(settled())));
+    const copies = await finishAll(Array.from({ length: 10 }, () => scoring.settle(settled())));
     expect(copies.filter((outcome) => outcome === 'applied')).toHaveLength(1);
 
     await Promise.all(
@@ -565,7 +565,7 @@ describe('reconciliation', () => {
   it('can rebuild while events are processed', async () => {
     const events = Array.from({ length: 100 }, (_, n) => scoring.settle(settled({ betId: `bet-${n}` })));
     const rebuilds = Array.from({ length: 5 }, () => rebuildScores(db));
-    await Promise.all([...events, ...rebuilds]);
+    await finishAll<unknown>([...events, ...rebuilds]);
     await expectScore('1000', at(0));
   });
 
@@ -700,19 +700,15 @@ describe('one tournament per database', () => {
       FOR EACH ROW WHEN (NEW.currency = 'GBP') EXECUTE FUNCTION wait_at_commit()
     `.execute(db);
     try {
-      const blocker = await db.startTransaction().execute();
-      const starts: Promise<void>[] = [];
-      let results;
-      try {
-        await sql`SELECT pg_advisory_xact_lock(1)`.execute(blocker);
-        starts.push(claimDatabase(db, withRates({ ...config.USD_RATES, GBP: '1.27' })));
+      const holdCommit = (blocker: Db) => sql`SELECT pg_advisory_xact_lock(1)`.execute(blocker);
+      const starts = await whileBlocked(db, holdCommit, async (start) => {
+        const first = start(claimDatabase(db, withRates({ ...config.USD_RATES, GBP: '1.27' })));
         await waitForBlockedQueries(db, 1);
-        starts.push(claimDatabase(db, withRates({ ...config.USD_RATES, CAD: '0.73' })));
+        const second = start(claimDatabase(db, withRates({ ...config.USD_RATES, CAD: '0.73' })));
         await waitForBlockedQueries(db, 2); // the second start waits for the first one
-      } finally {
-        await blocker.rollback().execute();
-        results = await Promise.allSettled(starts);
-      }
+        return [first, second];
+      });
+      const results = await Promise.allSettled(starts);
       expect(results).toMatchObject([
         { status: 'fulfilled' },
         { status: 'rejected', reason: { message: expect.stringContaining('GBP is 1.27, configured: none') } },
