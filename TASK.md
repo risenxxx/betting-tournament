@@ -1,6 +1,6 @@
 # Assignment
 
-The text of the technical assignment. Interpretations and implementation decisions do not belong in this file.
+An English translation of the technical assignment. Interpretations and implementation decisions do not belong in this file.
 
 > Service "Betting Tournament" on NestJS + PostgreSQL + RabbitMQ.
 >
