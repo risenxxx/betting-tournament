@@ -103,7 +103,9 @@ The assignment leaves these open. Reasons and alternatives are in [DECISIONS.md]
 
 - Points come from the whole `winAmount`, not from the net win.
 - `bet.rollback` is `{ betId, rolledBackAt }`.
-- The configured rate at processing time applies and is stored on the bet. A new bet without a rate is dead-lettered.
+- USD rates are fixed for the whole tournament; only new currencies can be added. The applied rate is stored on the bet. A new
+  bet without a rate is dead-lettered.
+- If one bet is rolled back several times, the earliest `rolledBackAt` counts.
 - A bet belongs to the tournament by its `settledAt`, however late it arrives.
 - Players are ranked from 1 full point. Smaller wins still add up.
 - A rollback counts even after the end of the tournament. Results are never frozen.
@@ -177,7 +179,11 @@ The skills are for [Claude Code](https://code.claude.com); nothing else in the r
 - One tournament per database. The next one needs a new database, see below.
 - One deployment per RabbitMQ virtual host. The queue name is fixed, so two deployments would split the events.
 - Retries cover about 4.5 minutes of downtime. After that, messages wait in the dead-letter queue and are replayed by hand.
-- All instances must have the same `USD_RATES`. This is not checked.
+- After a currency is added, instances that still run without it dead-letter its bets, and cannot restart until their
+  `USD_RATES` has it too. Replay these dead letters when all instances are updated.
+- A statement of the app is cancelled after `STATEMENT_TIMEOUT_MS`, and a wait for a lock after `LOCK_TIMEOUT_MS`. Events are then
+  redelivered, which uses up the delivery limit. A `pnpm reconcile --fix` that locks the scores for more than about 4.5 minutes
+  would therefore dead-letter events.
 - The position of a player below the top 100 takes time linear in the rank. Latency was measured without concurrent load only.
 - `X-Player-Id` is trusted, as the assignment requires. There is no authentication, and there are no metrics or health endpoints.
 

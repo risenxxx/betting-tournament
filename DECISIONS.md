@@ -302,17 +302,16 @@ metrics, health endpoints and leaderboard pagination.
 The assignment does not answer these. Each has the simplest safe choice and its alternatives. Changing one is a decision for a
 person.
 
-| Question                                                        | Current choice                                                  | Alternatives                                                               |
-| --------------------------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| Are amounts strings or JSON numbers?                            | Strings only; numbers are dead-lettered                         | Accept numbers and take the risk of lost precision                         |
-| Does a rollback count after the tournament has ended?           | Yes, always                                                     | Freeze results at the end, or after a grace period, before prizes are paid |
-| Can a rolled back bet be settled again?                         | No: the same payload is a duplicate, a different one a conflict | A version number in the events                                             |
-| What if two rollbacks of one bet have different `rolledBackAt`? | The latest one counts                                           | See entry 11                                                               |
-| Can the dates change during a tournament?                       | No                                                              | Allow a later end, if ignored bets can be sent again                       |
-| What do ids look like?                                          | 1–64 characters of `A-Z a-z 0-9 . _ : -`                        | UUID only                                                                  |
-| Which rate applies: at settlement or at processing?             | The configured rate at processing time, stored on the bet       | A rate history looked up by `settledAt`                                    |
-| How are dead letters replayed?                                  | By hand. They keep their routing key and reprocessing is safe   | A replay command, alerting on the queue length                             |
-| More than one tournament?                                       | One per deployment                                              | A `tournaments` table and a `tournament_id` in the projection key          |
+| Question                                              | Current choice                                                  | Alternatives                                                               |
+| ----------------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Are amounts strings or JSON numbers?                  | Strings only; numbers are dead-lettered                         | Accept numbers and take the risk of lost precision                         |
+| Does a rollback count after the tournament has ended? | Yes, always                                                     | Freeze results at the end, or after a grace period, before prizes are paid |
+| Can a rolled back bet be settled again?               | No: the same payload is a duplicate, a different one a conflict | A version number in the events                                             |
+| Can the dates change during a tournament?             | No                                                              | Allow a later end, if ignored bets can be sent again                       |
+| What do ids look like?                                | 1–64 characters of `A-Z a-z 0-9 . _ : -`                        | UUID only                                                                  |
+| Which rate applies: at settlement or at processing?   | One fixed rate per currency for the whole tournament            | A rate history looked up by `settledAt`                                    |
+| How are dead letters replayed?                        | By hand. They keep their routing key and reprocessing is safe   | A replay command, alerting on the queue length                             |
+| More than one tournament?                             | One per deployment                                              | A `tournaments` table and a `tournament_id` in the projection key          |
 
 ## Development workflow
 
@@ -367,3 +366,14 @@ from the rates. `consistency-reviewer` traced the sequence, and `test-engineer` 
 `no USD rate configured for currency "EUR"`. Then `settle` was changed to look for a stored bet before it rejects a missing rate.
 In the same round the reviewer also reported that tests contradicted the code. That was rejected: it had read the unfinished work
 of the other agent, and the skill now tells it to ignore that.
+
+After the implementation was published as a pull request, it went through two kinds of review there. CodeRabbit comments were
+checked against the code one by one: most were accepted, and one was rejected, because it would have made ranks depend on delivery
+order. The engineer's own review then changed two rules, the fixed exchange rates (entry 4) and the earliest rollback (entry 11),
+and added the time limits (entry 27). Where a comment left a business question open, the agent presented the options and the
+engineer chose.
+
+The agent ran on the engineer's machine and was started by hand after each round of comments. That was the simplest setup for a
+project of this size. The loop itself, from review comment to failing test, fix, independent review, CI and reply in the thread,
+does not depend on that: an implementation agent in the cloud could be triggered by the same comments. This repository shows the
+process, not such an automation.
