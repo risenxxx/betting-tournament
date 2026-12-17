@@ -3,17 +3,21 @@ import { Connection, type SyncMessage } from 'rabbitmq-client';
 import { vi } from 'vitest';
 import { createApp } from '../../src/app.ts';
 import { declareTopology, DEAD_LETTER_QUEUE, EXCHANGE, QUEUE } from '../../src/messaging/topology.ts';
-import { config } from './fixtures.ts';
+import type { Config } from '../../src/config.ts';
+import { config as defaults } from './fixtures.ts';
 
 interface LogLine {
   event: string;
   betId: string | null;
   playerId: string | null;
   outcome: string;
+  time: number;
+  err?: { code?: string };
 }
 
 /** The real app, a publisher and the log lines of the processed events. */
-export async function startHarness(instances = 1) {
+export async function startHarness(instances = 1, overrides: Partial<Config> = {}) {
+  const config = { ...defaults, ...overrides };
   const log: LogLine[] = [];
   const logStream = {
     write(line: string) {

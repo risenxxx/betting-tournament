@@ -6,6 +6,8 @@ x-app: &app
     RABBITMQ_URL: amqp://tournament:tournament@rabbitmq:5672
     PORT: 3000
     PREFETCH: 10
+    LOCK_TIMEOUT_MS: 3000
+    STATEMENT_TIMEOUT_MS: 10000
     DELIVERY_LIMIT: 10
     RETRY_DELAY_MS: 5000
     TOURNAMENT_START: '2026-12-01T00:00:00Z'

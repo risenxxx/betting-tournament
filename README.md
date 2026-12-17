@@ -152,6 +152,8 @@ database at the first start, and later starts with other dates fail.
 - `property.test.ts`: random streams of settles and rollbacks with copies, shuffled and processed by three app instances,
   compared with an in-memory model.
 - `events.test.ts`: schemas, payload hash and configuration.
+- `timeouts.test.ts`: time limits of the app, with a conflicting lock.
+- `producer.test.ts`: bet ids of a producer run.
 - `guard.test.ts`: the hook that blocks force pushes by coding agents.
 
 `scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API. CI runs all of this, with a minimum mutation

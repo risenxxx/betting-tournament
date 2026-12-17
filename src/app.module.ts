@@ -23,7 +23,14 @@ export class AppModule implements OnModuleInit, OnApplicationShutdown {
       controllers: [LeaderboardController],
       providers: [
         { provide: CONFIG, useValue: config },
-        { provide: DB, useFactory: () => createDb(config.DATABASE_URL) },
+        {
+          provide: DB,
+          useFactory: () =>
+            createDb(config.DATABASE_URL, {
+              lock_timeout: config.LOCK_TIMEOUT_MS,
+              statement_timeout: config.STATEMENT_TIMEOUT_MS,
+            }),
+        },
         ScoringService,
         LeaderboardService,
         BetEventsConsumer,

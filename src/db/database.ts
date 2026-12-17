@@ -47,9 +47,16 @@ export interface Database {
 export type Db = Kysely<Database>;
 export const DB = Symbol('DB');
 
-export function createDb(connectionString: string, onIdleClientError: (error: Error) => void = console.error): Db {
-  const pool = new Pool({ connectionString, max: 20, connectionTimeoutMillis: 5_000 });
+/** Milliseconds. PostgreSQL cancels the statement, which rolls its transaction back. */
+export interface TimeLimits {
+  lock_timeout: number;
+  statement_timeout: number;
+}
+
+/** The app passes limits. Migrations and reconciliation pass none, because they may take long. */
+export function createDb(connectionString: string, limits?: TimeLimits): Db {
+  const pool = new Pool({ connectionString, max: 20, connectionTimeoutMillis: 5_000, ...limits });
   // Without a listener, a connection dropped while idle would crash the process.
-  pool.on('error', onIdleClientError);
+  pool.on('error', console.error);
   return new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
 }

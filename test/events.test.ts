@@ -82,6 +82,10 @@ describe('configuration', () => {
     ['a numeric rate', { USD_RATES: '{"USD":"1","EUR":1.08}' }],
     ['a zero rate', { USD_RATES: '{"USD":"1","EUR":"0.00"}' }],
     ['rates that are not JSON', { USD_RATES: 'EUR=1.08' }],
+    ['no lock timeout', { LOCK_TIMEOUT_MS: '0' }], // 0 means "no limit" in PostgreSQL
+    ['no statement timeout', { STATEMENT_TIMEOUT_MS: '0' }],
+    ['a timeout that PostgreSQL cannot store', { STATEMENT_TIMEOUT_MS: '2147483648' }],
+    ['a lock timeout that the statement timeout hides', { LOCK_TIMEOUT_MS: '5000', STATEMENT_TIMEOUT_MS: '5000' }],
     ['an inverted window', { TOURNAMENT_END: '2025-01-01T00:00:00Z' }],
     ['a window that PostgreSQL cannot store', { TOURNAMENT_START: '0000-01-01T00:00:00Z' }],
     // AMQP sends the prefetch count as 16 bits. Above that, the app would run without a consumer.

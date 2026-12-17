@@ -189,6 +189,20 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
     the events.
 - **Source:** engineer (ack after commit, delivery limit, dead-lettering); the delayed retries are an agent proposal.
 
+### 27. How long may the app wait for the database?
+
+- **Context:** a lock held by someone else would block consumers without end. They occupy pool connections that HTTP requests need
+  too, and their messages stay unacknowledged.
+- **Decision:** connections of the app have a `lock_timeout` (3 s) and a `statement_timeout` (10 s), both configurable. A timeout
+  rolls the transaction back and is a temporary failure as in entry 10. `0` is refused, because it means "no limit".
+- **Not limited:** `pnpm migrate` and `pnpm reconcile`, which may take long. They use their own connections.
+- **Alternatives:** limits for the database role, which would also apply to administrative commands, because both use the same login
+  here; a separate pool for HTTP, which isolates the leaderboard but leaves consumers blocked.
+- **Consequences:** every timeout uses one delivery. A lock held for longer than the retries last (entry 10), for example by a very
+  long `reconcile --fix`, dead-letters events. The leaderboard answers 500 after a timeout. The server enforces the limits, so
+  they do not cover a dead network connection.
+- **Source:** engineer. The values are an agent proposal.
+
 ## Leaderboard ordering
 
 ### 11. How are ties ordered?
