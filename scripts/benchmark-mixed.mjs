@@ -386,9 +386,11 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
   let startedAt = Infinity;
   const inPhase = (time) => time >= startedAt + options.warmup * 1_000 && time < startedAt + seconds * 1_000;
 
-  const app = await startApp(urls, options, ({ event, betId, outcome, time }) => {
+  const app = await startApp(urls, options, ({ event, betId, outcome, time: loggedAt }) => {
     outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
     if (outcome === 'retried') return;
+    // The app logs the system clock, which drifts away from the monotonic clock of the plan.
+    const time = loggedAt + now() - Date.now();
     progress.finished += 1;
     progress.lastAt = time;
     if (inPhase(time)) progress.finishedInPhase += 1;
@@ -397,7 +399,7 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
     const planned = waiting.get(key);
     if (planned === undefined) return;
     waiting.delete(key);
-    if (inPhase(planned)) eventLatencies.push(Math.max(0, time - planned));
+    if (inPhase(planned)) eventLatencies.push(time - planned);
   });
   const publisher = rabbit.createPublisher({ confirm: true });
   const publish = async ({ type, body }) => {
