@@ -32,7 +32,7 @@ Tests need a running Docker daemon. The last row needs a `.env` (copy `.env.exam
 - `src/cli/`: entry points for migrate, produce and reconcile
 - `test/support/`: containers, fixtures, and a harness that runs the real app
 - `.claude/skills/`: `/verify-change` and `/implement-issue`. Other agents can follow the same steps from the files.
-- `scripts/`: migration check, compose smoke test, optional leaderboard benchmark
+- `scripts/`: migration check, compose smoke test, optional benchmarks of the leaderboard and of the whole app
 
 Files in `src/cli` and everything they import run directly in Node.js, which only strips types. Do not use decorators,
 enums or parameter properties there.

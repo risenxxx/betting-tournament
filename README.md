@@ -128,6 +128,7 @@ pnpm migrate
 pnpm check                   # lint, typecheck, tests
 pnpm test:mutation           # Stryker on src/scoring
 pnpm benchmark               # optional, leaderboard latency on a disposable database
+pnpm benchmark:mixed         # optional, load test of the whole application, see BENCHMARKS.md
 ```
 
 | Scenario                 | Expected effect                                                                             |
@@ -164,6 +165,12 @@ new currency can be added at any time and is fixed from then on.
 
 `scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API. CI runs all of this, with a minimum mutation
 score of 95% for `src/scoring`.
+
+### Performance
+
+[BENCHMARKS.md](BENCHMARKS.md) has the load tests of the whole application. In short, on a laptop with one instance: with 100,000
+players, 500 events and 100 requests per second, 95% of the requests took up to 32 ms. The position of a player is the limit: its
+query counts all players ahead, so with 1,000,000 players the same share took up to 197 ms. Scores were exact after every run.
 
 ## Engineering workflow
 
