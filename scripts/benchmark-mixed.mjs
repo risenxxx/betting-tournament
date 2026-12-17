@@ -61,17 +61,27 @@ const { values, positionals } = parseArgs({
 const overrides = Object.fromEntries(
   Object.entries(values)
     .filter(([name]) => name in DEFAULTS)
-    .map(([name, value]) => [name, Number(value)]),
+    .map(([name, value]) => [name, value.trim() === '' ? NaN : Number(value)]),
 );
 const names = positionals.length > 0 ? positionals : ['mixed'];
 const MAY_BE_ZERO = new Set(['events', 'rps', 'warmup', 'burst', 'hot-players', 'seed']);
 const isValid = ([name, value]) =>
   name === 'bottom' ? value >= 0 && value <= 1 : Number.isInteger(value) && value >= (MAY_BE_ZERO.has(name) ? 0 : 1);
-if (names.some((name) => !Object.hasOwn(PROFILES, name)) || !Object.entries(overrides).every(isValid)) {
+if (
+  names.some((name) => !Object.hasOwn(PROFILES, name)) ||
+  !Object.entries(overrides).every(isValid) ||
+  overrides.prefetch > 65_535
+) {
   console.error(`Usage: pnpm benchmark:mixed [${Object.keys(PROFILES).join('|')}...] [--option=value...]`);
   console.error(
     `Whole numbers: ${Object.keys(DEFAULTS).join(', ')} (bottom: a share from 0 to 1); also --json=FILE and --statements`,
   );
+  process.exit(1);
+}
+
+const runs = names.map((name) => ({ name, options: { ...DEFAULTS, ...PROFILES[name], ...overrides } }));
+if (runs.some(({ options }) => options['hot-players'] > options.players)) {
+  console.error('hot-players cannot be more than players');
   process.exit(1);
 }
 
@@ -295,7 +305,7 @@ async function verify(db, rabbit, options, events, bets, outcomes) {
   for (const units of expected.values()) if (units !== 0n) wrongTotals += 1;
 
   const { rows: stored } = await sql`
-    SELECT bet_id, status, player_id, currency, settled_at, rolled_back_at, trim_scale(win_amount * 100)::text AS cents,
+    SELECT bet_id, status, player_id, currency, settled_at, rolled_back_at, stake, trim_scale(win_amount * 100)::text AS cents,
            trim_scale(win_usd * 1000000)::text AS units
     FROM bets WHERE bet_id LIKE 'run-%'
   `.execute(db);
@@ -306,6 +316,7 @@ async function verify(db, rabbit, options, events, bets, outcomes) {
         row.status,
         row.player_id,
         row.currency,
+        row.stake,
         row.cents,
         row.units,
         row.settled_at?.toISOString(),
@@ -318,7 +329,7 @@ async function verify(db, rabbit, options, events, bets, outcomes) {
   for (const [betId, { player, currency, cents, units, settledAt, rolledBackAt }] of bets) {
     const status = rolledBackAt === null ? 'settled' : 'rolled_back';
     if (!storedBets.has(betId)) missingBets += 1;
-    else if (storedBets.get(betId) !== describe(status, player, currency, cents, units, settledAt, rolledBackAt))
+    else if (storedBets.get(betId) !== describe(status, player, currency, '1', cents, units, settledAt, rolledBackAt))
       wrongBets += 1;
   }
 
@@ -478,6 +489,9 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
     });
     const usageAtStart = sleep(startedAt + options.warmup * 1_000 - now()).then(usage);
     const usageAtEnd = sleep(startedAt + seconds * 1_000 - now()).then(usage);
+
+    // A failure is thrown where they are awaited. Until then it must not end the process without the clean-up.
+    for (const task of [measuring, usageAtStart, usageAtEnd]) task.catch(() => {});
 
     const [eventDelays, requestDelays] = await Promise.all([
       openLoop(startedAt, eventTimes, (n, planned) => {
@@ -652,8 +666,7 @@ try {
   console.log(environment);
 
   const results = [];
-  measuring: for (const name of names) {
-    const options = { ...DEFAULTS, ...PROFILES[name], ...overrides };
+  measuring: for (const { name, options } of runs) {
     for (let repetition = 1; repetition <= options.repeat; repetition++) {
       console.log(`\n${name}, run ${repetition} of ${options.repeat}`, JSON.stringify(options));
       const result = await runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options);

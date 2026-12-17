@@ -270,6 +270,8 @@ delivery order. Times that were stored before this rule stay, because earlier on
 | 1,000,000 | top 100 + rank 1,000,000 | 71.7 ms | 78.8 ms | 80.3 ms |
 
 - **Under load:** [BENCHMARKS.md](BENCHMARKS.md). The position query takes nearly all of the SQL time of mixed traffic.
+  The load generator is an own script (agent proposal): k6 cannot publish to RabbitMQ without a custom build, autocannon waits
+  for responses, and neither can check the scores afterwards.
 
 - **Source:** engineer.
 

@@ -1,6 +1,6 @@
 # Load test
 
-`pnpm benchmark:mixed [profile...] [--option=value...]` runs the whole application under load. It needs Docker and nothing else: it starts its own PostgreSQL and RabbitMQ containers and removes them at the end. It never reads `.env`. It is optional and not part of CI, because the numbers depend on the machine.
+`pnpm benchmark:mixed [profile...] [--option=value...]` runs the whole application under load. It needs a Git checkout with the dependencies from the README and a running Docker with its command line tool, on macOS or Linux. It starts its own PostgreSQL and RabbitMQ containers and removes them at the end. It never reads `.env`. It is optional and not part of CI, because the numbers depend on the machine.
 
 ```sh
 pnpm benchmark:mixed smoke                          # 7 seconds, to see that it works
@@ -35,7 +35,7 @@ Latency is p50 / p95 / p99 in ms. HTTP had no errors or timeouts and reached the
 | `contention --rps=0` (3 runs) |   300,000 |                    1,000 |          0 |                           | 6 / 11-516 / 401-1,587                  |     790-2,080 |                  0.5 |
 | `large`                       | 1,000,000 |                      100 |         50 | 81 / 197 / 217            | 7 / 15 / 22                             |             0 |                  4.0 |
 
-The backlog is the highest number of ready messages. In addition, up to 10 messages (`PREFETCH`) are delivered and not acknowledged. After each run the queue was empty within 0.1 s, also after the burst, which ends 30 s before the run does.
+The backlog is the highest number of ready messages. In addition, up to 10 messages (`PREFETCH`) are delivered and not acknowledged. The app finished the last event within 0.1 s after the end of each run, also after the burst, which ends 30 s before the run does.
 
 ### What is known and what is not
 
@@ -47,7 +47,7 @@ Measured:
 
 Not proven: the pauses look like waiting for the disk, for example checkpoints of PostgreSQL with default settings or the log of the RabbitMQ queue, on the virtual disk of Docker. Neither was measured.
 
-`mixed` is within the limit of DECISIONS.md, entry 14 (position queries of about 50 ms at p95). `contention` and `large` are above it.
+DECISIONS.md, entry 14, names a limit of about 50 ms at p95 for position queries. Their p95 was not measured separately. Their mean was 16 ms in `mixed`, but already 52 ms in `contention` and 96 ms in `large`.
 
 ## Method
 
