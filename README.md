@@ -29,8 +29,12 @@ Only Docker is needed:
 ```sh
 docker compose up --build --detach --wait app
 docker compose exec app node dist/cli/produce.js normal
+sleep 2
 curl -H 'X-Player-Id: carol' localhost:3000/leaderboard
 ```
+
+The app processes events asynchronously. If the result is not yet the one shown under [Leaderboard API](#leaderboard-api),
+repeat the last command.
 
 This starts PostgreSQL and RabbitMQ, applies the migrations, starts the app on port 3000 and publishes a few events. The
 RabbitMQ UI is at http://localhost:15672 (`tournament` / `tournament`).
@@ -106,7 +110,8 @@ The assignment leaves these open. Reasons and alternatives are in [DECISIONS.md]
 
 ## Development commands
 
-These need Node.js 26 and pnpm 12. Docker must be running for the tests.
+These need Node.js 26 and pnpm 12. Docker must be running for the tests. `pnpm install` also sets up git hooks, and a commit
+needs [gitleaks](https://github.com/gitleaks/gitleaks#installing) in the `PATH` (tested with 8.30).
 
 ```sh
 pnpm install
@@ -147,6 +152,7 @@ database at the first start, and later starts with other dates fail.
 - `property.test.ts`: random streams of settles and rollbacks with copies, shuffled and processed by three app instances,
   compared with an in-memory model.
 - `events.test.ts`: schemas, payload hash and configuration.
+- `guard.test.ts`: the hook that blocks force pushes by coding agents.
 
 `scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API. CI runs all of this, with a minimum mutation
 score of 95% for `src/scoring`.
@@ -165,10 +171,41 @@ The skills are for [Claude Code](https://code.claude.com); nothing else in the r
 
 ## Operational limitations
 
-- One tournament per database. For the next one, let the queue run empty, keep the old database as the archive and start with a
-  new one.
+- One tournament per database. The next one needs a new database, see below.
 - One deployment per RabbitMQ virtual host. The queue name is fixed, so two deployments would split the events.
 - Retries cover about 4.5 minutes of downtime. After that, messages wait in the dead-letter queue and are replayed by hand.
 - All instances must have the same `USD_RATES`. This is not checked.
 - The position of a player below the top 100 takes time linear in the rank. Latency was measured without concurrent load only.
 - `X-Player-Id` is trusted, as the assignment requires. There is no authentication, and there are no metrics or health endpoints.
+
+### Letting the queue run empty
+
+Both procedures below need an empty queue `tournament.bet-events`. Stop the producers and keep the app running with its current
+settings until this shows 0 messages, twice and at least 30 seconds apart:
+
+```sh
+docker compose exec rabbitmq rabbitmqctl list_queues name messages
+```
+
+The second look is needed because the number lags behind by some seconds. Do not rely on `messages_ready`: it does not include
+messages that wait for a delayed retry.
+
+### Starting the next tournament
+
+1. Let the queue run empty.
+2. Resolve the dead-letter queue while the old tournament is still running: fix the cause, for example a missing rate, and replay
+   what should count. In the new database an old bet would be ignored as `out_of_window`, and the old result would stay wrong.
+   Invalid and conflicting events are dead-lettered again; a person decides about them.
+3. Run `pnpm reconcile`, stop the app and keep the database as the archive.
+4. Start with a new database and the new dates, then start the producers.
+
+### Changing `DELIVERY_LIMIT` or `RETRY_DELAY_MS`
+
+They are arguments of the queue. With other values than the existing queue has, neither the app nor the producer starts
+(`PRECONDITION_FAILED`).
+
+1. Let the queue run empty, then stop all instances of the app.
+2. Delete the queue: `docker compose exec rabbitmq rabbitmqctl delete_queue tournament.bet-events`. This also deletes messages
+   that are still in it, and quorum queues do not support `--if-empty`.
+3. Start the app with the new values, which declares the queue again, and only then the producers. Until then the exchange has
+   nowhere to route events and drops them.

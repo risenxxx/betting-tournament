@@ -97,8 +97,9 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   database.
 - **Consequences:** the app needs the database to start. Dates cannot change during a tournament: bets outside the window are
   not stored, so a wider window could not bring them back.
-- **Next tournament:** let the queue run empty, stop the app, keep the database as the archive and start with a new one. A
-  rollback of an old bet that arrives later becomes a tombstone there and does not correct the old result.
+- **Next tournament:** let the queue run empty, resolve the dead-letter queue, keep the database as the archive and start with a
+  new one. README.md has the steps. Events of old bets that arrive later cannot correct the old result: a settlement is ignored as
+  `out_of_window`, and a rollback becomes a tombstone in the new database.
 - **Existing databases:** a database created before migration `0002` gets an empty table, and the next start records the
   configured window. Stop old instances first, and make sure that it is still the window of the stored bets; this is not
   checked.
@@ -182,8 +183,8 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
     queue.
   - Dead-lettering is `at-least-once`, and the dead-letter queue has no delivery limit: the default would drop a message that
     was looked at too many times.
-  - The settings are queue arguments, so changing them needs the queue to be re-declared. In production they would be a broker
-    policy.
+  - The settings are queue arguments, so changing them needs the queue to be deleted and declared again. README.md has the steps
+    that lose no messages. In production they would be a broker policy.
   - The app declares the queues before it listens, so it does not start without RabbitMQ. An outage while it runs affects only
     the events.
 - **Source:** engineer (ack after commit, delivery limit, dead-lettering); the delayed retries are an agent proposal.
@@ -196,6 +197,10 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   ahead.
 - **Detail:** `last_changed_at` is the latest event time among the events that count, not the time of processing. "Last
   processed" would give different ranks for the same events and could not be rebuilt from `bets`.
+- **Rolled back bets:** they count for the time, although not for the total. So a settled bet that arrives after its rollback also
+  moves `last_changed_at` and adds no points. This is deliberate: both arrival orders must end in the same state.
+- **Cost:** among equal totals, a cancelled bet can move the player down. [Issue #2](https://github.com/risenxxx/betting-tournament/issues/2)
+  proposes to ignore rolled back bets completely.
 - **Source:** engineer.
 
 **Two rollbacks of one bet with different `rolledBackAt`** (agent proposal): the latest one counts. It is logged as `applied`,
