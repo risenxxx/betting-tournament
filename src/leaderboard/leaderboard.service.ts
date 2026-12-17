@@ -51,30 +51,21 @@ export class LeaderboardService {
     return rows.map((row, index) => ({ rank: index + 1, playerId: row.player_id, points: row.points }));
   }
 
+  /**
+   * Counts the players with a higher total and those who are ahead among equal totals. Two counts, because the first one
+   * reads most of the index and must not check the tie-break for every player.
+   */
   private async standing(db: Db, playerId: string): Promise<Standing | undefined> {
     return db
       .selectFrom('player_scores as me')
-      .select((eb) => [
-        eb
-          .selectFrom('player_scores as ahead')
-          .select(sql<number>`COUNT(*)::int + 1`.as('rank'))
-          // Redundant with the OR below, but lets the index bound the scan.
-          .whereRef('ahead.total_usd', '>=', 'me.total_usd')
-          .where((inner) =>
-            inner.or([
-              inner('ahead.total_usd', '>', inner.ref('me.total_usd')),
-              inner('ahead.last_changed_at', '<', inner.ref('me.last_changed_at')),
-              inner.and([
-                inner('ahead.last_changed_at', '=', inner.ref('me.last_changed_at')),
-                inner('ahead.player_id', '<', inner.ref('me.player_id')),
-              ]),
-            ]),
-          )
-          .$asScalar()
-          .$notNull()
-          .as('rank'),
-        points,
-      ])
+      .select((eb) => {
+        const ahead = eb.selectFrom('player_scores as ahead').select(sql<number>`COUNT(*)::int`.as('count'));
+        const higher = ahead.whereRef('ahead.total_usd', '>', 'me.total_usd');
+        const tied = ahead
+          .whereRef('ahead.total_usd', '=', 'me.total_usd')
+          .where(sql<boolean>`(ahead.last_changed_at, ahead.player_id) < (me.last_changed_at, me.player_id)`);
+        return [sql<number>`${higher} + ${tied} + 1`.as('rank'), points];
+      })
       .where('me.player_id', '=', playerId)
       .where('me.total_usd', '>=', MIN_TOTAL_USD)
       .executeTakeFirst();
