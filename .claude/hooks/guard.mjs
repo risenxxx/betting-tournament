@@ -30,8 +30,10 @@ if (target) {
   }
 }
 
+// The shell removes a backslash before a line break, so such lines are one command.
+const commands = (input.command ?? '').replace(/\\\n/g, '');
 // Each simple command on its own, so a flag of a neighbouring command does not count.
-for (const command of (input.command ?? '').split(/[;&|\n]+/)) {
+for (const command of commands.split(/[;&|\n]+/)) {
   if (!/\bgit\b.*\bpush\b/.test(command)) continue;
   if (/\s(--force\S*|-[a-zA-Z]*f[a-zA-Z]*|\+\S+)(\s|$)/.test(command)) {
     block('Force push is not allowed in this repository.');
