@@ -11,6 +11,7 @@ declare module 'vitest' {
   export interface ProvidedContext {
     databaseUrl: string;
     rabbitmqUrl: string;
+    rabbitmqContainerId: string;
   }
 }
 
@@ -23,6 +24,8 @@ export default async function setup(project: TestProject): Promise<() => Promise
       .withWaitStrategy(Wait.forLogMessage(/ready to accept connections/, 2))
       .start(),
     new GenericContainer(RABBITMQ)
+      // Queue counters are refreshed every 5 s by default. See `queueCounts` in harness.ts.
+      .withEnvironment({ RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: '-rabbit quorum_tick_interval 200' })
       .withExposedPorts(5672)
       .withWaitStrategy(Wait.forLogMessage(/Server startup complete/))
       .start(),
@@ -36,6 +39,7 @@ export default async function setup(project: TestProject): Promise<() => Promise
 
   project.provide('databaseUrl', databaseUrl);
   project.provide('rabbitmqUrl', rabbitmqUrl);
+  project.provide('rabbitmqContainerId', rabbitmq.getId());
   return async () => {
     await Promise.all([postgres.stop(), rabbitmq.stop()]);
   };
