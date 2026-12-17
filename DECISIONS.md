@@ -76,7 +76,9 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   tournament. The check runs at startup: an instance that still runs without a new currency dead-letters its bets, but never
   applies another rate.
 - **Existing databases:** as for the window in entry 22, the next start records the configured rates. They are not compared with
-  the rates on stored bets.
+  the rates on stored bets, so the operator has to do that first:
+  `SELECT DISTINCT currency, rate_applied FROM bets WHERE rate_applied IS NOT NULL`. Two rates for one currency mean that the
+  totals are already inconsistent, and a person has to decide what to do.
 - **Source:** engineer. The two details below are agent proposals.
 - **USD:** its rate must be present and equal to 1, otherwise the app does not start. A wrong value would multiply every USD
   win, and neither the constraints nor reconciliation could notice, because they trust the stored rate.
@@ -236,7 +238,8 @@ time is `applied`, because it changes the stored bet. Points are subtracted once
 - Cost of the choice: when an earlier rollback arrives after a later one, `last_changed_at` can move back. Only then it is
   recomputed from the player's bets, under a lock on the score row. A partial index on `bets` supports this.
 - Existing databases: stop all instances of the old version first, because they still store the latest time. Times that are
-  already stored stay; earlier ones were not kept.
+  already stored stay, because earlier ones were not kept. So a bet that was rolled back several times before the upgrade can
+  still cost its player a rank among equal totals.
 
 ### 13. How is the position calculated?
 
