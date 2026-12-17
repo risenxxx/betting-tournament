@@ -226,6 +226,9 @@ Databases from before migration `0005` contain times of rolled back bets in `pla
 2. Run `pnpm migrate`, then `pnpm reconcile --fix`. Totals do not change, but players with equal totals can change places.
 3. Start the new version.
 
+This does not change `bets`. A bet that was rolled back several times while the latest time still won keeps that time, because
+earlier ones were not stored. It affects the audit data only.
+
 ### Changing `DELIVERY_LIMIT` or `RETRY_DELAY_MS`
 
 They are arguments of the queue. With other values than the existing queue has, neither the app nor the producer starts
