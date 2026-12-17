@@ -259,7 +259,7 @@ delivery order. Times that were stored before this rule stay, because earlier on
 - **Alternatives:** stored ranks, which change for many rows on every event; a window function over all players.
 - **Consequences:** for a player below the top 100, counting is linear in the rank.
 - **Vacuum:** the count reads only the index where `VACUUM` has run since the last change. Migration `0007` starts it after 1,000
-  changed rows instead of 20% of the table (agent proposal). With 1,000,000 players and 100 events per second this took the mean
+  updated rows instead of 20% of the table (agent proposal). With 1,000,000 players and 100 events per second this took the mean
   from about 100 to about 60 ms. In the profiles with
   more events and fewer players it has no clear effect.
 - **Measured** with `pnpm benchmark` on 2026-12-17: the whole service call, 200 sequential samples per row after 20 warm-up

@@ -357,7 +357,10 @@ async function statementCounters(db) {
   `.execute(db);
   return new Map(rows.map((row) => [row.id, row]));
 }
-/** Index entries of the ranking index that were read, and how many of them also needed a visit to the table. */
+/**
+ * Index entries of the ranking index that were read, and how many of them also needed a visit to the table. The second
+ * number is a lower bound: PostgreSQL does not count visits that find an outdated row version.
+ */
 async function rankingIndexCounters(db) {
   const { rows } = await sql`
     SELECT idx_tup_read::float8 AS read, idx_tup_fetch::float8 AS fetched
@@ -741,7 +744,7 @@ function summary({
     }),
     'DB connections: max busy / pool full': `${database.maxBusyConnections} / ${round(database.poolSaturatedShare * 100)}%`,
     'DB connections: max waiting for a lock': database.maxBlockedConnections,
-    'Ranking index: entries that needed the table': `${round(tableVisitsPerIndexEntry * 100)}%`,
+    'Ranking index: entries that needed the table': `>= ${round(tableVisitsPerIndexEntry * 100)}%`,
     'CPU cores: app / postgres / rabbitmq': Object.values(cpuCores).map(round).join(' / '),
     'Memory MiB: app / postgres / rabbitmq': Object.values(memoryMiB).map(Math.round).join(' / '),
     'Generator delay p50 / p95 / p99 / max, ms': ms(generatorDelay),

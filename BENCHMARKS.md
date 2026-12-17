@@ -64,7 +64,7 @@ Two changes of #13, each compared in alternating runs on the same machine, with 
 
 `mixed` and `large` improve in every pair. `contention` does not show a clear difference: in the first run before the change, the CPU was used up and 14.5% of the requests failed with a 5xx, and the other two pairs are close to each other. The laptop was in normal use, and a test run overlapped with part of the third pair.
 
-**2. Earlier `VACUUM` of `player_scores`,** after 1,000 changed rows instead of 20% of the table (migration `0007`). The count reads only the index as long as `VACUUM` has run since the last change of a page. Otherwise it also visits the table. Both columns already have the first change, `--duration=90`:
+**2. Earlier `VACUUM` of `player_scores`,** after 1,000 updated rows instead of 20% of the table (migration `0007`). Inserted rows alone keep the default threshold. The count reads only the index as long as `VACUUM` has run since the last change of a page. Otherwise it also visits the table. The share of such entries is a lower bound: PostgreSQL does not count visits that find an outdated row version. Both columns already have the first change, `--duration=90`:
 
 | Profile               | Index entries that needed the table: before |  after | Position query, mean: before | after           | Requests p95: before | after              |
 | --------------------- | ------------------------------------------: | -----: | ---------------------------- | --------------- | -------------------- | ------------------ |
