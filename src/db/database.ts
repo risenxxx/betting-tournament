@@ -38,10 +38,17 @@ export interface TournamentTable {
   ends_at: Timestamptz;
 }
 
+/** The fixed USD rates of the tournament. */
+export interface TournamentRatesTable {
+  currency: string;
+  usd_rate: string;
+}
+
 export interface Database {
   bets: BetsTable;
   player_scores: PlayerScoresTable;
   tournament: TournamentTable;
+  tournament_rates: TournamentRatesTable;
 }
 
 export type Db = Kysely<Database>;

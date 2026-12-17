@@ -63,16 +63,25 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
 ### 4. How do rates work?
 
 - **Context:** rates come from config, and config changes between deployments.
-- **Decision:** config holds USD per unit as decimal strings. The rate at processing time and the resulting `win_usd` are
-  stored on the bet. A new bet in an unknown currency is dead-lettered.
+- **Decision:** config holds USD per unit as decimal strings. The applied rate and the resulting `win_usd` are stored on the bet.
+  A new bet in an unknown currency is dead-lettered.
+- **Rates are fixed for the tournament:** the first start records them in `tournament_rates`, and later starts must agree. A
+  recorded rate can be neither changed nor left out. A new currency can be added and is fixed from then on, so that its dead
+  letters can still be replayed. Values are compared as `numeric`, so `"1.080"` equals `"1.08"`.
 - **Alternatives:** converting with the current rate when reading, which rewrites history; 0 points for an unknown currency,
-  which hides lost points.
-- **Consequences:** a rollback subtracts exactly what was added. A dead letter can be replayed once the rate exists. Instances
-  running with different rates would apply different rates to new bets.
+  which hides lost points; unchecked config, which gives equal bets different points during a rolling deployment without
+  reconciliation noticing; versioned rates, which need a rate history; a closed set of currencies, which loses the bets in a
+  forgotten one.
+- **Consequences:** a rollback subtracts exactly what was added. A wrong rate cannot be corrected by config during the
+  tournament. The check runs at startup: an instance that still runs without a new currency dead-letters its bets, but never
+  applies another rate.
+- **Existing databases:** as for the window in entry 22, the next start records the configured rates. They are not compared with
+  the rates on stored bets.
 - **Source:** engineer. The two details below are agent proposals.
 - **USD:** its rate must be present and equal to 1, otherwise the app does not start. A wrong value would multiply every USD
   win, and neither the constraints nor reconciliation could notice, because they trust the stored rate.
-- **Removed rates:** a bet that is already stored is recognised as a duplicate or conflict without a rate.
+- **Missing rates:** a bet that is already stored is recognised as a duplicate or conflict without a rate. This matters for an
+  instance that does not have a new currency yet.
 
 ## Tournament boundaries
 

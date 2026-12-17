@@ -139,8 +139,9 @@ pnpm benchmark               # optional, leaderboard latency on a disposable dat
 
 Bet ids are new on every run, so scenarios can be repeated.
 
-All settings are in [.env.example](.env.example). `USD_RATES` must contain `"USD": "1"`. The tournament dates are recorded in the
-database at the first start, and later starts with other dates fail.
+All settings are in [.env.example](.env.example). `USD_RATES` must contain `"USD": "1"`. The tournament dates and rates are
+recorded in the database at the first start. Later starts with other dates, with another rate or without a recorded rate fail. A
+new currency can be added at any time and is fixed from then on.
 
 ## Testing and verification
 
@@ -207,8 +208,8 @@ messages that wait for a delayed retry.
 4. Run `pnpm reconcile`. If it reports mismatches, find the cause, run `pnpm reconcile --fix` and check again. Continue only with
    0 mismatches.
 5. Stop the app and keep the database as the archive.
-6. Set the new `DATABASE_URL`, `TOURNAMENT_START` and `TOURNAMENT_END`, create and migrate the new database, start the app and then
-   the producers.
+6. Set the new `DATABASE_URL`, `TOURNAMENT_START` and `TOURNAMENT_END`. This is also the only moment when rates in `USD_RATES` can
+   change. Create and migrate the new database, start the app and then the producers.
 
 ### Changing `DELIVERY_LIMIT` or `RETRY_DELAY_MS`
 

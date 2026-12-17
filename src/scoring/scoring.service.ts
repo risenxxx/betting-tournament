@@ -34,7 +34,7 @@ export class ScoringService {
 
     const rate = usdRateFor(event.currency, this.config.USD_RATES);
     if (rate === undefined) {
-      // The rate may have been removed after this bet was accepted.
+      // Another instance may already know the currency and have accepted this bet.
       const known = await this.compareWithStored(this.db, event.betId, hash);
       if (known) return known;
       throw new RejectedEventError(`no USD rate configured for currency "${event.currency}"`);

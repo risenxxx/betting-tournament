@@ -1,3 +1,4 @@
+import { sql } from 'kysely';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { Env } from '../src/config.ts';
 import { BetRollback, BetSettled, RejectedEventError } from '../src/events.ts';
@@ -404,7 +405,13 @@ describe('reconciliation', () => {
 
 describe('one tournament per database', () => {
   const next = { ...config, TOURNAMENT_END: new Date('2026-03-01T00:00:00Z') };
-  const forget = () => db.deleteFrom('tournament').execute();
+  const forget = async () => {
+    await db.deleteFrom('tournament').execute();
+    await db.deleteFrom('tournament_rates').execute();
+  };
+  const withRates = (USD_RATES: Record<string, string>) => ({ ...config, USD_RATES });
+  const recordedRates = () =>
+    db.selectFrom('tournament_rates').select(['currency', 'usd_rate']).orderBy('currency').execute();
   beforeEach(forget);
   afterAll(forget);
 
@@ -423,7 +430,7 @@ describe('one tournament per database', () => {
   });
 
   // DECISIONS 22: the same window is the same instants, however the configuration writes them.
-  it('accepts the recorded window written with other offsets', async () => {
+  it('accepts the recorded window and rates written in another way', async () => {
     await claimDatabase(db, config);
     const sameWindow = Env.parse({
       DATABASE_URL: config.DATABASE_URL,
@@ -434,7 +441,9 @@ describe('one tournament per database', () => {
       RETRY_DELAY_MS: '100',
       TOURNAMENT_START: '2026-01-01T01:00:00+01:00',
       TOURNAMENT_END: '2026-01-31T19:00:00.000-05:00',
-      USD_RATES: '{"USD":"1"}',
+      LOCK_TIMEOUT_MS: '5000',
+      STATEMENT_TIMEOUT_MS: '10000',
+      USD_RATES: '{"JPY":"0.00670","EUR":"1.080","USD":"1.00"}',
     });
     await expect(claimDatabase(db, sameWindow)).resolves.toBeUndefined();
   });
@@ -446,6 +455,88 @@ describe('one tournament per database', () => {
     await claimDatabase(db, config);
     await expect(claimDatabase(db, { ...config, ...change })).rejects.toThrow(
       'This database belongs to the tournament',
+    );
+  });
+
+  // DECISIONS 4: equal bets must be worth the same on every instance, so recorded rates are fixed.
+  it.each([
+    ['another rate', { USD: '1', EUR: '1.12', JPY: '0.0067' }, 'EUR is 1.08, configured: 1.12'],
+    ['missing rates', { USD: '1' }, 'EUR is 1.08, configured: none; JPY is 0.0067, configured: none'],
+    ['another rate next to a new currency', { USD: '1', EUR: '1.080001', JPY: '0.0067', GBP: '1.27' }, 'EUR is 1.08'],
+  ])('refuses %s and records nothing', async (_, rates, message) => {
+    await claimDatabase(db, config);
+    const before = await recordedRates();
+    await expect(claimDatabase(db, withRates(rates))).rejects.toThrow(message);
+    expect(await recordedRates()).toEqual(before);
+    expect(before).toEqual([
+      { currency: 'EUR', usd_rate: '1.08' },
+      { currency: 'JPY', usd_rate: '0.0067' },
+      { currency: 'USD', usd_rate: '1' },
+    ]);
+  });
+
+  it('accepts a new currency, whose rate is fixed from then on', async () => {
+    await claimDatabase(db, config);
+    await claimDatabase(db, withRates({ ...config.USD_RATES, GBP: '1.27' }));
+    await expect(claimDatabase(db, withRates({ ...config.USD_RATES, GBP: '1.3' }))).rejects.toThrow(
+      'GBP is 1.27, configured: 1.3',
+    );
+    await expect(claimDatabase(db, config)).rejects.toThrow('GBP is 1.27, configured: none');
+  });
+
+  it('accepts only one of two different rates that start together', async () => {
+    const results = await Promise.allSettled([
+      claimDatabase(db, withRates({ USD: '1', EUR: '1.08', JPY: '0.0067' })),
+      claimDatabase(db, withRates({ JPY: '0.0067', EUR: '1.12', USD: '1' })),
+    ]);
+    expect(results.map((result) => result.status).toSorted()).toEqual(['fulfilled', 'rejected']);
+  });
+
+  // DECISIONS 4: a recorded currency may not be missing. One after the other, the second start would be refused, so
+  // two parallel starts that add different currencies must not both succeed either.
+  it('accepts only one of two starts that add different currencies together', async () => {
+    await claimDatabase(db, config);
+    // Holds the first start at its commit, when it has already compared the rates.
+    await sql`
+      CREATE FUNCTION wait_at_commit() RETURNS trigger LANGUAGE plpgsql AS
+      $$ BEGIN PERFORM pg_advisory_xact_lock_shared(1); RETURN NULL; END $$
+    `.execute(db);
+    await sql`
+      CREATE CONSTRAINT TRIGGER wait_at_commit AFTER INSERT ON tournament_rates DEFERRABLE INITIALLY DEFERRED
+      FOR EACH ROW WHEN (NEW.currency = 'GBP') EXECUTE FUNCTION wait_at_commit()
+    `.execute(db);
+    try {
+      const blocker = await db.startTransaction().execute();
+      const starts: Promise<void>[] = [];
+      let results;
+      try {
+        await sql`SELECT pg_advisory_xact_lock(1)`.execute(blocker);
+        starts.push(claimDatabase(db, withRates({ ...config.USD_RATES, GBP: '1.27' })));
+        await waitForBlockedQueries(db, 1);
+        starts.push(claimDatabase(db, withRates({ ...config.USD_RATES, CAD: '0.73' })));
+        // The second start either finishes or waits for the first one.
+        await Promise.race([Promise.allSettled([starts[1]]), waitForBlockedQueries(db, 2)]);
+      } finally {
+        await blocker.rollback().execute();
+        results = await Promise.allSettled(starts);
+      }
+      expect(results.map((result) => result.status).toSorted()).toEqual(['fulfilled', 'rejected']);
+      expect(await recordedRates()).toHaveLength(4);
+    } finally {
+      await sql`DROP FUNCTION wait_at_commit CASCADE`.execute(db);
+    }
+  });
+
+  // DECISIONS 4, "Existing databases": a database from before the rates were recorded has a window and no rates.
+  it('records the rates of a database that only has a window, but not in a refused start', async () => {
+    await claimDatabase(db, config);
+    await db.deleteFrom('tournament_rates').execute();
+    await expect(claimDatabase(db, next)).rejects.toThrow('This database belongs to the tournament');
+    expect(await recordedRates()).toEqual([]);
+
+    await claimDatabase(db, config);
+    await expect(claimDatabase(db, withRates({ ...config.USD_RATES, EUR: '1.12' }))).rejects.toThrow(
+      'EUR is 1.08, configured: 1.12',
     );
   });
 

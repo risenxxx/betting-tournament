@@ -263,6 +263,7 @@ describe('tournament window of the database', () => {
   it.each([
     ['TOURNAMENT_START', otherStart],
     ['TOURNAMENT_END', otherEnd],
+    ['EUR rate', { USD_RATES: { ...config.USD_RATES, EUR: '1.12' } }],
   ])('refuses to start with another %s and changes nothing', async (_, other) => {
     const fresh = await freshDatabase();
     try {

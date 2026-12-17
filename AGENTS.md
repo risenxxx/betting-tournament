@@ -23,7 +23,7 @@ Tests need a running Docker daemon. The last row needs a `.env` (copy `.env.exam
 - `src/config.ts`: environment schema
 - `src/scoring/scoring.service.ts`: settle and rollback transactions. The core of the service.
 - `src/scoring/rates.ts`: currency rate lookup
-- `src/scoring/tournament.ts`: binds the database to one tournament window at startup
+- `src/scoring/tournament.ts`: binds the database to one tournament window and its USD rates at startup
 - `src/scoring/reconcile.ts`: recomputes `player_scores` from `bets`
 - `src/messaging/topology.ts`: exchanges, queues, retry and dead-letter settings
 - `src/messaging/bet-events.consumer.ts`: maps outcomes and errors to ack, retry or dead-letter; logs outcomes
@@ -53,7 +53,8 @@ enums or parameter properties there.
 7. **Write `bets` first, then `player_scores`.** A different order can deadlock.
 8. **Never drop an event silently.** It is applied, logged as ignored, or dead-lettered.
 9. **The field order in `payloadHash` is fixed.** Changing it turns every redelivery into a conflict.
-10. **One database, one tournament.** The window is recorded at the first start. Do not add a way around the check.
+10. **One database, one tournament.** The window and the USD rates are recorded at the first start. A recorded rate never
+    changes; only new currencies are added. Do not add a way around the check.
 
 ## Verification
 
