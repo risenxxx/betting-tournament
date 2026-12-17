@@ -6,7 +6,7 @@ import type { BetEvent, BetSettled } from '../events.ts';
 import { declareTopology, EXCHANGE } from '../messaging/topology.ts';
 
 const env = loadEnv(RabbitEnv.extend(TournamentEnv.shape));
-const run = randomUUID().slice(0, 8); // new bet ids on every run
+const run = randomUUID(); // new bet ids on every run
 
 // The first moment of the tournament, so that all events are valid and count however short it is.
 const start = env.TOURNAMENT_START.toISOString();
