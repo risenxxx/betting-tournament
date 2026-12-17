@@ -1,5 +1,5 @@
 import type { INestApplication } from '@nestjs/common';
-import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { BetEventsConsumer } from '../src/messaging/bet-events.consumer.ts';
 import { findMismatches } from '../src/scoring/reconcile.ts';
 import { ScoringService } from '../src/scoring/scoring.service.ts';
@@ -8,42 +8,33 @@ import { startHarness } from './support/harness.ts';
 
 // DECISIONS 6: a crash between commit and ack leads to a redelivery, which finds the bet row and changes nothing.
 const db = connect();
-let harness: Awaited<ReturnType<typeof startHarness>>;
-/** The only instance that consumes. Each test disconnects it and leaves a successor here. */
-let consuming: INestApplication;
+let harness: Awaited<ReturnType<typeof startHarness>> | undefined;
 
-beforeAll(async () => {
-  harness = await startHarness();
-  consuming = harness.app;
+// Every case has its own app and queues, so a case that fails halfway leaves nothing to the next one.
+beforeEach(() => truncate(db));
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await harness?.close();
+  harness = undefined;
 });
-beforeEach(async () => {
-  await truncate(db);
-  harness.log.length = 0;
-});
-afterAll(async () => {
-  await harness.close();
-  await db.destroy();
-});
-
-/** Acknowledgements that this instance has sent. */
-const acknowledged = (app: INestApplication) => app.get(BetEventsConsumer)['consumer']!.stats.acknowledged;
+afterAll(() => db.destroy());
 
 /** Runs the real transaction, then keeps the consumer inside its handler: committed, but not acknowledged. */
 function pauseAfterCommit(app: INestApplication) {
   const scoring = app.get(ScoringService);
   const settle = scoring.settle.bind(scoring);
   const undo = scoring.rollback.bind(scoring);
-  const committed = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
+  const paused = { committed: false, resume: resume.resolve };
   const pause = async <T>(transaction: Promise<T>) => {
     const result = await transaction;
-    committed.resolve();
+    paused.committed = true;
     await resume.promise;
     return result;
   };
   vi.spyOn(scoring, 'settle').mockImplementation((event) => pause(settle(event)));
   vi.spyOn(scoring, 'rollback').mockImplementation((event) => pause(undo(event)));
-  return { committed: committed.promise, resume: resume.resolve };
+  return paused;
 }
 
 it.each([
@@ -52,51 +43,49 @@ it.each([
 ])(
   'counts a $type once if the connection is lost after the commit and before the ack',
   async ({ type, before, body, status, total }) => {
+    const current = await startHarness();
+    harness = current;
     // The other bet keeps the total above 0, so that a second subtraction would give a wrong total.
     for (const event of [settled({ betId: 'other' }), ...before]) await new ScoringService(db, config).settle(event);
-    const first = consuming;
-    const acknowledgedBefore = acknowledged(first);
-    const paused = pauseAfterCommit(first);
+    const paused = pauseAfterCommit(current.app);
     try {
-      await harness.publish(type, body);
-      await paused.committed;
+      await current.publish(type, body);
+      await vi.waitFor(
+        () => {
+          if (paused.committed) return;
+          const attempts = current.log.map(({ outcome, err }) => `${outcome}: ${err?.message}`);
+          throw new Error(`the ${type} transaction did not commit, attempts: [${attempts.join(', ')}]`);
+        },
+        { timeout: 10_000 },
+      );
 
       // `db` is another connection, so it sees only what is committed.
       const stored = await bet(db);
       const score = await scores(db);
       expect(stored).toMatchObject({ status });
       expect(score).toMatchObject([{ player_id: 'alice', total_usd: total }]);
-      expect(acknowledged(first)).toBe(acknowledgedBefore);
+      await current.waitForUnacknowledged(1, 'the broker must still wait for the first acknowledgement');
 
-      first.get(BetEventsConsumer)['rabbit']!.unsafeDestroy();
-      consuming = await harness.startApp();
-      await harness.waitForLog(1);
+      current.app.get(BetEventsConsumer)['rabbit']!.unsafeDestroy();
+      await current.startApp();
+      await current.waitForLog(1);
 
-      // The first instance is still paused, so this line comes from the new one. The broker would not deliver a message
-      // again after its acknowledgement.
-      expect(harness.log).toMatchObject([{ event: type, betId: 'bet-1', playerId: 'alice', outcome: 'duplicate' }]);
-      await vi.waitFor(() => expect(acknowledged(consuming)).toBe(1));
+      // The first instance is still paused, so this line comes from the new one.
+      expect(current.log).toMatchObject([{ event: type, betId: 'bet-1', playerId: 'alice', outcome: 'duplicate' }]);
+      // The new instance stays connected, so only an acknowledgement can take the message out of the queue.
+      await current.waitForUnacknowledged(0, 'the broker must receive the acknowledgement of the duplicate');
       expect(await bet(db)).toEqual(stored);
       expect(await scores(db)).toEqual(score);
       expect(await findMismatches(db)).toEqual([]);
     } finally {
-      // Otherwise the first instance could not stop, and after a failure the next test would inherit the pause.
-      paused.resume();
-      vi.restoreAllMocks();
+      paused.resume(); // otherwise the first instance could not stop
     }
-    await harness.waitForLog(2);
 
-    // The counter above only shows that the second acknowledgement was sent. If the broker had not received it, the
-    // message would return to the queue now and reach the next instance before the new event.
-    await consuming.get(BetEventsConsumer).onModuleDestroy();
-    consuming = await harness.startApp();
-    await harness.publish('bet.settled', settled({ betId: 'next' }));
-    await harness.waitForLog(3);
-    expect(harness.log.map(({ betId, outcome }) => `${betId} ${outcome}`)).toEqual([
+    await current.waitForLog(2);
+    expect(current.log.map(({ betId, outcome }) => `${betId} ${outcome}`)).toEqual([
       'bet-1 duplicate',
       'bet-1 applied', // the first instance, after its pause
-      'next applied',
     ]);
-    expect(await harness.deadLetterCount()).toBe(0);
+    expect(await current.deadLetterCount()).toBe(0);
   },
 );
