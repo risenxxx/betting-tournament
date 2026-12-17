@@ -478,7 +478,7 @@ describe('concurrency', () => {
       }
       return operations;
     });
-    await Promise.all(pending);
+    await finishAll(pending);
     expect(await scores(db)).toEqual(expected);
     expect(await findMismatches(db)).toEqual([]);
   });
@@ -487,7 +487,7 @@ describe('concurrency', () => {
     const copies = await finishAll(Array.from({ length: 10 }, () => scoring.settle(settled())));
     expect(copies.filter((outcome) => outcome === 'applied')).toHaveLength(1);
 
-    await Promise.all(
+    await finishAll(
       Array.from({ length: 50 }, (_, n) => scoring.settle(settled({ betId: `parallel-${n}`, winAmount: '0.1' }))),
     );
     await expectScore('15', at(0));
@@ -576,7 +576,7 @@ describe('reconciliation', () => {
       await scoring.settle(settled({ betId: `moved-${n}`, settledAt: at(30 + n) }));
       await scoring.settle(settled({ betId: `only-${n}`, playerId: `player-${n}` }));
     }
-    await Promise.all(
+    await finishAll(
       Array.from({ length: 20 }, (_, n) => scoring.rollback(rollback({ betId: `moved-${n}`, rolledBackAt: at(100) }))),
     );
 
@@ -588,10 +588,9 @@ describe('reconciliation', () => {
     ]).flat();
     const rebuilds = Array.from({ length: 5 }, () => rebuildScores(db));
     const checks = Array.from({ length: 10 }, () => findMismatches(db));
-    const settledWork = await Promise.allSettled([...work, ...rebuilds]);
-    expect(settledWork.filter((result) => result.status === 'rejected')).toEqual([]);
+    const [found] = await finishAll<unknown>([Promise.all(checks), ...work, ...rebuilds]);
     // Each check is one snapshot, so it never sees a half-applied event.
-    expect(await Promise.all(checks)).toEqual(Array.from({ length: 10 }, () => []));
+    expect(found).toEqual(Array.from({ length: 10 }, () => []));
     expect(await bet(db, 'moved-19')).toMatchObject({ rolled_back_at: new Date(at(79)) });
     await expectScore('200', at(19));
   });

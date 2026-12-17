@@ -51,6 +51,7 @@ async function writeOldState() {
       bet('c2', 'carol', '20.5', 6),
       bet('d1', 'dave', '3', 10, 11),
       bet('e1', 'erin', '0', 10),
+      bet('f1', 'frank', '0.5', 9), // below 1 point: not ranked, but the fraction must not get lost
     ])
     .execute();
   await db
@@ -64,6 +65,7 @@ async function writeOldState() {
       { player_id: 'bob', total_usd: '10.8', last_changed_at: at(13) },
       { player_id: 'carol', total_usd: '22.248', last_changed_at: at(6) },
       { player_id: 'dave', total_usd: '0', last_changed_at: at(11) },
+      { player_id: 'frank', total_usd: '0.54', last_changed_at: at(9) },
     ])
     .execute();
 }
@@ -71,10 +73,10 @@ async function writeOldState() {
 const ranking = async () => (await new LeaderboardService(db).get(undefined)).top.map((row) => row.playerId);
 const allBets = () => db.selectFrom('bets').selectAll().orderBy('bet_id').execute();
 async function indexes() {
-  const { rows } = await sql<{ name: string }>`
-    SELECT indexname AS name FROM pg_indexes WHERE tablename = 'bets' ORDER BY indexname
+  const { rows } = await sql<{ indexdef: string }>`
+    SELECT indexdef FROM pg_indexes WHERE tablename = 'bets' AND indexname <> 'bets_pkey' ORDER BY indexname
   `.execute(db);
-  return rows.map((row) => row.name);
+  return rows.map((row) => row.indexdef);
 }
 
 it('applies the current tie-break rule to a database of the previous version', async () => {
@@ -82,7 +84,7 @@ it('applies the current tie-break rule to a database of the previous version', a
   expect(error).toBeUndefined();
   await writeOldState();
   expect(await ranking()).toEqual(['carol', 'bob', 'alice']);
-  expect(await indexes()).toEqual(['bets_pkey', 'bets_winning_player_idx']);
+  expect(await indexes()).toEqual([expect.stringContaining('bets_winning_player_idx')]);
   const bets = await allBets();
 
   await migrate();
@@ -91,10 +93,14 @@ it('applies the current tie-break rule to a database of the previous version', a
     { player_id: 'alice', total_usd: '10.8', last_changed_at: new Date(at(12)) },
     { player_id: 'bob', total_usd: '10.8', last_changed_at: new Date(at(13)) },
     { player_id: 'carol', total_usd: '22.248', last_changed_at: new Date(at(6)) },
+    { player_id: 'frank', total_usd: '0.54', last_changed_at: new Date(at(9)) },
   ]);
   expect(await ranking()).toEqual(['carol', 'alice', 'bob']);
   expect(await allBets()).toEqual(bets);
-  expect(await indexes()).toEqual(['bets_active_player_settled_idx', 'bets_pkey']);
+  expect(await indexes()).toEqual([
+    'CREATE INDEX bets_active_player_settled_idx ON public.bets USING btree (player_id, settled_at) ' +
+      "WHERE ((status = 'settled'::text) AND (win_usd > (0)::numeric))",
+  ]);
   expect(await findMismatches(db)).toEqual([]);
 
   // Only once: a later `pnpm migrate`, which compose runs at every start, leaves the rows alone.
