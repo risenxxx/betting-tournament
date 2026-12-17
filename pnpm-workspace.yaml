@@ -1,0 +1,3 @@
+# Dependency build scripts are denied unless listed here.
+allowBuilds:
+  '@swc/core': false

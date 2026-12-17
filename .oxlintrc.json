@@ -1,0 +1,12 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc", "import", "promise"],
+  "options": { "typeAware": true },
+  "categories": { "correctness": "error", "suspicious": "error", "perf": "error" },
+  "env": { "node": true },
+  "ignorePatterns": ["dist"],
+  "rules": {
+    // A NestJS module is a class that carries only its decorator.
+    "typescript/no-extraneous-class": ["error", { "allowWithDecorator": true }]
+  }
+}

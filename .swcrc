@@ -1,0 +1,10 @@
+{
+  "jsc": {
+    "target": "es2024",
+    "parser": { "syntax": "typescript", "decorators": true },
+    "transform": { "legacyDecorator": true },
+    "rewriteRelativeImportExtensions": true
+  },
+  "module": { "type": "es6" },
+  "sourceMaps": true
+}
