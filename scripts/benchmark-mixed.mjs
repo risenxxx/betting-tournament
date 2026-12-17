@@ -357,6 +357,14 @@ async function statementCounters(db) {
   `.execute(db);
   return new Map(rows.map((row) => [row.id, row]));
 }
+/** Index entries of the ranking index that were read, and how many of them also needed a visit to the table. */
+async function rankingIndexCounters(db) {
+  const { rows } = await sql`
+    SELECT idx_tup_read::float8 AS read, idx_tup_fetch::float8 AS fetched
+    FROM pg_stat_user_indexes WHERE indexrelname = 'player_scores_ranking_idx'
+  `.execute(db);
+  return rows[0];
+}
 function statementsBetween(before, after) {
   const used = [...after.values()]
     .map(({ id, calls, ms, query }) => ({
@@ -588,6 +596,7 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
       postgres: await containerUsage(postgres),
       rabbitmq: await containerUsage(rabbitContainer),
       statements: values.statements && (await statementCounters(db)),
+      ranking: await rankingIndexCounters(db),
     });
     const usageAtStart = sleep(startedAt + options.warmup * 1_000 - now()).then(usage);
     const usageAtEnd = sleep(startedAt + seconds * 1_000 - now()).then(usage);
@@ -676,6 +685,9 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
       },
       cpuCores: { app: cores('app'), postgres: cores('postgres'), rabbitmq: cores('rabbitmq') },
       memoryMiB: { app: after.app.memory, postgres: after.postgres.memory, rabbitmq: after.rabbitmq.memory },
+      // Close to 1 when the visibility map is out of date, close to 0 right after a VACUUM.
+      tableVisitsPerIndexEntry:
+        (after.ranking.fetched - before.ranking.fetched) / (after.ranking.read - before.ranking.read || 1),
       generatorDelay: latency([...eventDelays, ...requestDelays]),
       correctness,
       // Two separate questions: is the state right, and did the load reach the app at all?
@@ -702,7 +714,17 @@ function workloadStatus(options, http, noEvents) {
 
 const round = (value) => (typeof value === 'number' ? Math.round(value * 100) / 100 : value);
 const ms = ({ p50, p95, p99, max }) => [p50, p95, p99, max].map((value) => value?.toFixed(1) ?? '-').join(' / ');
-function summary({ http, events, database, cpuCores, memoryMiB, generatorDelay, correct, workload }) {
+function summary({
+  http,
+  events,
+  database,
+  tableVisitsPerIndexEntry,
+  cpuCores,
+  memoryMiB,
+  generatorDelay,
+  correct,
+  workload,
+}) {
   return {
     ...(http && {
       'HTTP requested / achieved per s': `${http.requestedRps} / ${round(http.achievedRps)}`,
@@ -719,6 +741,7 @@ function summary({ http, events, database, cpuCores, memoryMiB, generatorDelay, 
     }),
     'DB connections: max busy / pool full': `${database.maxBusyConnections} / ${round(database.poolSaturatedShare * 100)}%`,
     'DB connections: max waiting for a lock': database.maxBlockedConnections,
+    'Ranking index: entries that needed the table': `${round(tableVisitsPerIndexEntry * 100)}%`,
     'CPU cores: app / postgres / rabbitmq': Object.values(cpuCores).map(round).join(' / '),
     'Memory MiB: app / postgres / rabbitmq': Object.values(memoryMiB).map(Math.round).join(' / '),
     'Generator delay p50 / p95 / p99 / max, ms': ms(generatorDelay),

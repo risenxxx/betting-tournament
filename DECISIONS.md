@@ -254,20 +254,25 @@ delivery order. Times that were stored before this rule stay, because earlier on
 
 - **Context:** the endpoint returns the top 100 and the position of one player.
 - **Decision:** the top 100 is read from the index on the ordering columns. The position is the number of players ahead + 1.
-  Both queries use one `REPEATABLE READ` snapshot, so `me` cannot contradict `top`.
+  Players with a higher total and those ahead among equal totals are counted separately, so the tie-break is not checked for
+  everybody (agent proposal). Both queries use one `REPEATABLE READ` snapshot, so `me` cannot contradict `top`.
 - **Alternatives:** stored ranks, which change for many rows on every event; a window function over all players.
 - **Consequences:** for a player below the top 100, counting is linear in the rank.
+- **Vacuum:** the count reads only the index where `VACUUM` has run since the last change. Migration `0007` starts it after 1,000
+  changed rows instead of 20% of the table (agent proposal). With 1,000,000 players and 100 events per second this took the mean
+  from about 100 to about 60 ms. In the profiles with
+  more events and fewer players it has no clear effect.
 - **Measured** with `pnpm benchmark` on 2026-12-17: the whole service call, 200 sequential samples per row after 20 warm-up
   calls, PostgreSQL 19.0 in a container with default settings and warm cache, Apple M3 Max. This is latency without concurrent
   load.
 
 | Players   | Request                  | p50     | p95     | p99     |
 | --------- | ------------------------ | ------- | ------- | ------- |
-| 100,000   | top 100 + rank 100,000   | 8.5 ms  | 9.5 ms  | 10.1 ms |
-| 300,000   | top 100 + rank 300,000   | 22.9 ms | 25.4 ms | 26.7 ms |
-| 1,000,000 | top 100                  | 0.4 ms  | 0.7 ms  | 0.8 ms  |
-| 1,000,000 | top 100 + rank 500,000   | 37.2 ms | 41.1 ms | 42.1 ms |
-| 1,000,000 | top 100 + rank 1,000,000 | 71.7 ms | 78.8 ms | 80.3 ms |
+| 100,000   | top 100 + rank 100,000   | 5.1 ms  | 5.9 ms  | 6.2 ms  |
+| 300,000   | top 100 + rank 300,000   | 13.0 ms | 16.2 ms | 17.1 ms |
+| 1,000,000 | top 100                  | 0.4 ms  | 0.6 ms  | 0.8 ms  |
+| 1,000,000 | top 100 + rank 500,000   | 21.6 ms | 26.0 ms | 28.8 ms |
+| 1,000,000 | top 100 + rank 1,000,000 | 44.1 ms | 51.1 ms | 52.0 ms |
 
 - **Under load:** [BENCHMARKS.md](BENCHMARKS.md). The position query takes nearly all of the SQL time of mixed traffic.
   The load generator is an own script (agent proposal): k6 cannot publish to RabbitMQ without a custom build, autocannon waits

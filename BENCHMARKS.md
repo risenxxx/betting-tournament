@@ -11,7 +11,7 @@ pnpm benchmark:mixed mixed --statements             # also the most expensive SQ
 
 ## Summary
 
-Measured on 2026-12-17 with one app instance. These are results of one laptop, not guarantees.
+Measured on 2026-12-17 with one app instance. These are results of one laptop, not guarantees. This summary, [Results](#results) and [SQL time](#sql-time) describe the state before [#13](https://github.com/risenxxx/betting-tournament/issues/13). [Faster position query](#faster-position-query) has the numbers after it.
 
 - **The position of a player is the limit for reads.** This one query used 95-99% of the SQL time in `mixed`, `contention` and `large`. It counts all players ahead, so its cost grows with the number of players, see [SQL time](#sql-time). With 1,000,000 players, 50 requests per second keep 4 CPU cores of PostgreSQL busy.
 - **Reads can hold up scoring.** `contention` and `large` run close to the limit of this machine. When position queries used 6 or more of the 8 CPU cores of the containers, only about half of the events were processed in time, and the rest waited in the queue for up to 30 s.
@@ -50,6 +50,34 @@ Measured separately with `pnpm benchmark:mixed mixed contention large --duration
 
 The laptop was in normal use during these runs, unlike during those above, and the first run of `large` also has a higher delay of the generator (7 ms at p95). They are therefore slower. They show what happens when the CPU runs out, and not a typical latency. All events were processed in the end, and all final states were correct.
 
+### Faster position query
+
+Two changes of #13, each compared in alternating runs on the same machine, with `--statements`. All final states were correct.
+
+**1. Two counts instead of one.** The query checked the tie-break for every player ahead. Now it counts the players with a higher total, and separately those ahead among equal totals. Three pairs, `--duration=60`:
+
+| Profile      | Position query, mean: before | after                 | Requests p95: before | after              |
+| ------------ | ---------------------------- | --------------------- | -------------------- | ------------------ |
+| `mixed`      | 17.6 / 15.2 / 15.2 ms        | 12.7 / 12.9 / 12.9 ms | 40 / 32 / 32 ms      | 30 / 28 / 28 ms    |
+| `contention` | 209 / 69 / 61 ms             | 70 / 55 / 59 ms       | 5,505 / 130 / 114 ms | 156 / 104 / 117 ms |
+| `large`      | 105 / 99 / 97 ms             | 79 / 75 / 78 ms       | 220 / 206 / 204 ms   | 172 / 164 / 172 ms |
+
+`mixed` and `large` improve in every pair. `contention` does not show a clear difference: in the first run before the change, the CPU was used up and 14.5% of the requests failed with a 5xx, and the other two pairs are close to each other. The laptop was in normal use, and a test run overlapped with part of the third pair.
+
+**2. Earlier `VACUUM` of `player_scores`,** after 1,000 changed rows instead of 20% of the table (migration `0007`). The count reads only the index as long as `VACUUM` has run since the last change of a page. Otherwise it also visits the table. Both columns already have the first change, `--duration=90`:
+
+| Profile               | Index entries that needed the table: before |  after | Position query, mean: before | after           | Requests p95: before | after              |
+| --------------------- | ------------------------------------------: | -----: | ---------------------------- | --------------- | -------------------- | ------------------ |
+| `large` (3 pairs)     |                                         36% | 19-21% | 100 / 102 / 96 ms            | 57 / 62 / 64 ms | 222 / 231 / 217 ms   | 136 / 134 / 136 ms |
+| `mixed` (1 pair)      |                                         97% |    95% | 13.4 ms                      | 13.7 ms         | 28 ms                | 29 ms              |
+| `contention` (1 pair) |                                         96% |    92% | 56 ms                        | 53 ms           | 104 ms               | 101 ms             |
+
+In `large`, PostgreSQL used 2.4-2.7 CPU cores instead of 4.0-4.2. `mixed` and `contention` do not benefit: they change the table faster than autovacuum, which looks once a minute by default, can follow. The runs of the two tables have different durations and cannot be compared with each other.
+
+**Events.** In `large`, the event p95 stayed at 12-17 ms. In `mixed` and `contention` it varies more between equal runs than between the versions, so an effect on scoring is not shown.
+
+**What stays.** The cost still grows with the number of players ahead. The changes move the limit and do not remove it.
+
 ### What is known and what is not
 
 Measured:
@@ -77,7 +105,7 @@ DECISIONS.md, entry 14, names a limit of about 50 ms at p95 for position queries
 - Apple M3 Max with 14 cores and 36 GiB, OrbStack 29.8.2 with 8 CPUs and 24 GiB for containers. Generator, app and containers share the machine.
 - Node.js 26.15.0, `postgres:19.0-alpine3.25` and `rabbitmq:4.4.2-management-alpine` with default settings and no resource limits.
 - One app instance, `PREFETCH=10`, 20 database connections.
-- Application code of commit `13b14fb`. Later commits did not change it.
+- Application code of commit `13b14fb`, except for [Faster position query](#faster-position-query).
 
 ## Limitations
 
