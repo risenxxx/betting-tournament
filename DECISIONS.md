@@ -230,9 +230,10 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   player a rank among equal totals. Ignoring it only when the rollback comes first: ranks would depend on delivery order.
 - **Consequences:** every rollback of a winning bet looks up the latest remaining one, under a lock on the score row. If there is
   none, it deletes the row; a settlement that arrives meanwhile waits for the commit and inserts the row again. The index of
-  migration `0005` makes the lookup independent of the number of bets: for a player with 100,000 bets it took 59 ms with the
+  migration `0005` gives the latest bet without reading the others: for a player with 100,000 bets the lookup took 59 ms with the
   index of `0004`, which had to read all of them, and 0.05 ms with the new one (`EXPLAIN ANALYZE`, 1,000,000 bets, PostgreSQL
-  19.0).
+  19.0). Entries of bets that were just rolled back stay in the index until PostgreSQL cleans them up. Right after one statement
+  had rolled back the latest 99,999 bets of a player, the first lookup took 8 ms, the second 0.3 ms.
 - **Existing databases:** stored times follow the old rule until the projection is rebuilt. README.md, "Updating to the current
   tie-break rule", has the steps.
 - **Source:** engineer. The index is an agent proposal.

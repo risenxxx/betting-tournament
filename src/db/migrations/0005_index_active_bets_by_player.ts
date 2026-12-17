@@ -1,7 +1,7 @@
 import { type Kysely, sql } from 'kysely';
 
 /**
- * For every rollback: the latest active bet of a player is one index entry, however many bets the player has.
+ * For every rollback: finds the latest active bet of a player without reading the others.
  * Replaces the index of 0004, which had to read all of them.
  */
 export async function up(db: Kysely<unknown>): Promise<void> {
