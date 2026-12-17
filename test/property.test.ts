@@ -70,15 +70,23 @@ const RATE_UNITS = { USD: 10_000n, EUR: 10_800n, JPY: 67n };
 function referenceScores(bets: Bet[]) {
   const players = new Map<string, { total: bigint; changedAt: number }>();
   for (const bet of bets) {
-    if (!bet.inWindow || bet.winCents === 0n) continue;
+    // Only active winning bets count, for the total and for the time. A player without one has no score.
+    if (!bet.inWindow || bet.winCents === 0n || bet.rolledBackAt !== null) continue;
     const player = players.get(bet.playerId) ?? { total: 0n, changedAt: 0 };
-    if (bet.rolledBackAt === null) player.total += bet.winCents * RATE_UNITS[bet.currency];
-    // The earliest rollback counts, whatever the delivery order.
-    const rolledBackAt = bet.rolledBackAt === null ? 0 : Math.min(...bet.rolledBackAt);
-    player.changedAt = Math.max(player.changedAt, bet.settledAt, rolledBackAt);
+    player.total += bet.winCents * RATE_UNITS[bet.currency];
+    player.changedAt = Math.max(player.changedAt, bet.settledAt);
     players.set(bet.playerId, player);
   }
   return players;
+}
+
+/** The earliest rollback of each bet is kept for audit, whatever the delivery order. */
+function referenceRollbacks(bets: Bet[]) {
+  return new Map(
+    bets.flatMap(({ rolledBackAt }, index) =>
+      rolledBackAt === null ? [] : [[`bet-${index}`, new Date(at(Math.min(...rolledBackAt)))] as const],
+    ),
+  );
 }
 
 function referenceRanking(players: ReturnType<typeof referenceScores>) {
@@ -105,6 +113,15 @@ async function storedScores() {
   return new Map(rows.map((row) => [row.player_id, { units: row.units, changedAt: row.last_changed_at }]));
 }
 
+async function storedRollbacks() {
+  const rows = await db
+    .selectFrom('bets')
+    .select(['bet_id', 'rolled_back_at'])
+    .where('status', '=', 'rolled_back')
+    .execute();
+  return new Map(rows.map((row) => [row.bet_id, row.rolled_back_at]));
+}
+
 it('reaches the reference leaderboard for any order, duplication and concurrency', { timeout: 180_000 }, async () => {
   await fc.assert(
     fc.asyncProperty(streamArbitrary, async ({ bets, events }) => {
@@ -113,6 +130,7 @@ it('reaches the reference leaderboard for any order, duplication and concurrency
       await Promise.all(events.map(({ type, body }) => harness.publish(type, body)));
       await harness.waitForLog(events.length);
 
+      expect(await storedRollbacks()).toEqual(referenceRollbacks(bets));
       const reference = referenceScores(bets);
       expect(await storedScores()).toEqual(
         new Map(

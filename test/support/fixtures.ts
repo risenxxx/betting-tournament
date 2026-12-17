@@ -47,6 +47,12 @@ export function rollback(overrides: Partial<BetRollback> = {}): BetRollback {
   return { betId: 'bet-1', rolledBackAt: at(60), ...overrides };
 }
 
+/** Every delivery order of the given events. */
+export function permutations<T>(items: T[]): T[][] {
+  if (items.length === 0) return [[]];
+  return items.flatMap((item, index) => permutations(items.toSpliced(index, 1)).map((rest) => [item].concat(rest)));
+}
+
 export function bet(db: Db, betId = 'bet-1') {
   return db.selectFrom('bets').selectAll().where('bet_id', '=', betId).executeTakeFirst();
 }
