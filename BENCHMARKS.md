@@ -125,7 +125,7 @@ Measured:
 
 Not proven: the pauses look like waiting for the disk, for example checkpoints of PostgreSQL with default settings or the log of the RabbitMQ queue, on the virtual disk of Docker. Neither was measured.
 
-DECISIONS.md, entry 14, names a limit of about 50 ms at p95 for position queries. Their p95 was not measured directly. It must be above the limit in `contention` and `large`: a fifth of the requests ask for one of the last 100 players, and the query for the last player takes 84-88 ms at the median even after #13, see [The position query alone](#the-position-query-alone). The entry also names reads that compete with scoring. Both conditions are met from 300,000 players on at this load.
+DECISIONS.md, entry 14, names a limit of about 50 ms at p95 for position queries. Their p95 was not measured directly. It is probably above the limit in `contention` and `large`: a fifth of the requests ask for one of the last 100 players, and the query for the last player took 84-88 ms at the median even after #13, in separate runs, see [The position query alone](#the-position-query-alone). The entry also names reads that compete with scoring. Both conditions are met from 300,000 players on at this load.
 
 ## Method
 

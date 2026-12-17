@@ -286,8 +286,9 @@ delivery order. Times that were stored before this rule stay, because earlier on
   sorted set scores are floats.
 - **Revisit when:** position queries take more than about 50 ms at p95, or reads compete with scoring writes. Redis would then be
   a read cache, never the source of truth.
-- **State:** under the load of [BENCHMARKS.md](BENCHMARKS.md), both conditions are met from 300,000 players on. Issue #13 made the
-  query faster, but did not change how its cost grows. What to do next is an open question below.
+- **State:** under the load of [BENCHMARKS.md](BENCHMARKS.md), reads competed with
+  scoring from 300,000 players on, and the p95 of position queries was probably above the limit. Issue #13 made the query faster,
+  but did not change how its cost grows. Whether reads still hold up scoring after it was not measured. What to do next is an open question below.
 - **Source:** engineer.
 
 ### 15. Can `X-Player-Id` be trusted?
@@ -389,8 +390,8 @@ is switched off in `stryker.config.json`.
 - **Why:** an agent starts with little context, so the goal must be written down where the engineer can correct it. Small pull
   requests can be reviewed and rejected one by one. Independent tasks could also run in parallel, each in its own Git worktree.
 - **Merges:** the engineer decides about every merge. For the follow-up pull requests the engineer gave the permission in the chat
-  with the agent, naming them, and the agent then ran the merge command. Without such a permission the rule in AGENTS.md applies:
-  an agent stops before the merge. GitHub shows the account of the engineer in both cases, because the agent uses it.
+  with the agent, naming them, and the agent then ran the merge command. AGENTS.md
+  forbids this to an agent and names no exception, on purpose: only the engineer can make one, for a named pull request. GitHub shows the account of the engineer in both cases, because the agent uses it.
 - **Exceptions:** two changes of the documents have no issue, pull requests #10 and #15. The commit of #10 was pushed to `main`
   directly, as the engineer allowed, and GitHub then marked the pull request as merged.
 - **Source:** engineer.

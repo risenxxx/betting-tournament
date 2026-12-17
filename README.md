@@ -182,7 +182,7 @@ deterministic checks in CI are the gate; a finding of an AI review is a claim un
 - `/verify-change` runs an independent correctness review and independent, requirements-derived tests before the project checks.
 - `/implement-issue <number>` takes a GitHub issue to a pull request and stops before the merge.
 
-Follow-up work goes through an issue and a pull request. One example, from a measurement to an optimization:
+Follow-up work goes through an issue and a pull request, except for two changes of the documents (DECISIONS.md, entry 28). One example, from a measurement to an optimization:
 
 1. **Question.** Issue [#3](https://github.com/risenxxx/betting-tournament/issues/3) asked how the service behaves when reads and events compete.
 2. **Measurement.** Pull request [#9](https://github.com/risenxxx/betting-tournament/pull/9) added the load test. The engineer's review found that it could report a
