@@ -169,8 +169,9 @@ score of 95% for `src/scoring`.
 ### Performance
 
 [BENCHMARKS.md](BENCHMARKS.md) has the load tests of the whole application. In short, on a laptop with one instance: with 100,000
-players, 500 events and 100 requests per second, 95% of the requests took up to 32 ms. The position of a player is the limit: its
-query counts all players ahead, so with 1,000,000 players the same share took up to 197 ms. Scores were exact after every run.
+players, 500 events and 100 requests per second, 95% of the requests took up to about 30 ms. The position of a player is the limit:
+its query counts all players ahead, so with 1,000,000 players, 100 events and 50 requests per second the same share took up to
+126-150 ms. Scores were exact after every run.
 
 ## Engineering workflow
 
@@ -194,7 +195,7 @@ The skills are for [Claude Code](https://code.claude.com); nothing else in the r
 - A statement of the app is cancelled after `STATEMENT_TIMEOUT_MS`, and a wait for a lock after `LOCK_TIMEOUT_MS`. Events are then
   redelivered, which uses up the delivery limit. A `pnpm reconcile --fix` that locks the scores for more than about 4.5 minutes
   would therefore dead-letter events.
-- The position of a player below the top 100 takes time linear in the rank. Latency was measured without concurrent load only.
+- The position of a player below the top 100 takes time linear in the rank. See [Performance](#performance).
 - `X-Player-Id` is trusted, as the assignment requires. There is no authentication, and there are no metrics or health endpoints.
 
 ### Where the settings are

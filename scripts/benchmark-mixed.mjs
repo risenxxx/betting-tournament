@@ -13,11 +13,12 @@ import { cpus, totalmem } from 'node:os';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { sql } from 'kysely';
+import { CompiledQuery, sql } from 'kysely';
 import { Connection } from 'rabbitmq-client';
 import { GenericContainer, Wait } from 'testcontainers';
 import { createDb } from '../dist/db/database.js';
 import { migrateToLatest } from '../dist/db/migrate.js';
+import { LeaderboardService } from '../dist/leaderboard/leaderboard.service.js';
 import { DEAD_LETTER_QUEUE, declareTopology, EXCHANGE, QUEUE } from '../dist/messaging/topology.js';
 import { findMismatches, rebuildScores } from '../dist/scoring/reconcile.js';
 
@@ -56,6 +57,7 @@ const { values, positionals } = parseArgs({
     ...Object.fromEntries(Object.keys(DEFAULTS).map((name) => [name, { type: 'string' }])),
     json: { type: 'string' }, // file for the full results
     statements: { type: 'boolean' }, // also print the most expensive SQL statements
+    explain: { type: 'boolean' }, // a diagnostic run: explains the position query under load, which adds load itself
   },
 });
 const overrides = Object.fromEntries(
@@ -74,7 +76,7 @@ if (
 ) {
   console.error(`Usage: pnpm benchmark:mixed [${Object.keys(PROFILES).join('|')}...] [--option=value...]`);
   console.error(
-    `Whole numbers: ${Object.keys(DEFAULTS).join(', ')} (bottom: a share from 0 to 1); also --json=FILE and --statements`,
+    `Whole numbers: ${Object.keys(DEFAULTS).join(', ')} (bottom: a share from 0 to 1); also --json=FILE, --statements and --explain`,
   );
   process.exit(1);
 }
@@ -94,6 +96,7 @@ const CURRENCIES = Object.keys(RATES);
 const MAX_OPEN_REQUESTS = 2_000;
 const REQUEST_TIMEOUT_MS = 10_000;
 const SAMPLE_MS = 250;
+const EXPLAIN_PAUSE_MS = 2_000;
 
 const now = () => performance.timeOrigin + performance.now();
 const seedCents = (n, options) => 100 + ((n * 7_919 + options.seed) % options['distinct-totals']);
@@ -357,6 +360,82 @@ async function statementCounters(db) {
   `.execute(db);
   return new Map(rows.map((row) => [row.id, row]));
 }
+/** The position query exactly as the app builds it, so that the diagnosis cannot drift away from the code. */
+async function positionQuery(db, playerId) {
+  let compiled;
+  const capture = {
+    transformQuery({ node, queryId }) {
+      compiled = db.getExecutor().compileQuery(node, queryId);
+      return node;
+    },
+    transformResult: async ({ result }) => result,
+  };
+  await new LeaderboardService(db).standing(db.withPlugin(capture), playerId);
+  return compiled;
+}
+/** Players near these positions at the start. Their positions change only a little during a run. */
+function representativePlayers(options) {
+  const order = Array.from({ length: options.players }, (_, index) => index + 1).toSorted(
+    (a, b) => seedCents(b, options) - seedCents(a, options) || seedTime(a) - seedTime(b),
+  );
+  return [0.01, 0.25, 0.5, 1].map((part) => {
+    const position = Math.ceil(options.players * part);
+    return { position, playerId: `player-${order[position - 1]}` };
+  });
+}
+/** Runs the position query of one player and adds up what its index scans did. */
+async function explainPosition(db, playerId) {
+  const { sql: text, parameters } = await positionQuery(db, playerId);
+  const { rows } = await db.executeQuery(
+    CompiledQuery.raw(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${text}`, [...parameters]),
+  );
+  const [explained] = rows[0]['QUERY PLAN'];
+  const scans = [];
+  const visit = (node) => {
+    if (node['Index Name'] === 'player_scores_ranking_idx') scans.push(node);
+    node.Plans?.forEach(visit);
+  };
+  visit(explained.Plan);
+  const sum = (value) => scans.reduce((total, node) => total + value(node) * node['Actual Loops'], 0);
+  return {
+    ms: explained['Execution Time'],
+    entries: sum((node) => node['Actual Rows'] + (node['Rows Removed by Filter'] ?? 0)),
+    // Already a total of all loops, unlike the numbers of rows.
+    heapFetches: scans.reduce((total, node) => total + (node['Heap Fetches'] ?? 0), 0),
+    buffers: explained.Plan['Shared Hit Blocks'] + explained.Plan['Shared Read Blocks'],
+    scans: [...new Set(scans.map((node) => node['Node Type']))].join(', '),
+  };
+}
+function explainSummary(samples) {
+  return Object.values(Object.groupBy(samples, ({ position }) => position)).map((list) => {
+    const middle = (name) =>
+      percentile(
+        list.map((sample) => sample[name]).toSorted((a, b) => a - b),
+        50,
+      );
+    return {
+      position_at_start: list[0].position,
+      samples: list.length,
+      ms: round(middle('ms')),
+      index_entries: middle('entries'),
+      heap_fetches: middle('heapFetches'),
+      buffers: middle('buffers'),
+      scans: list[0].scans,
+    };
+  });
+}
+/**
+ * For the whole workload, not for one query, because the top 100 reads the same index. `--explain` shows the position
+ * query alone. Index entries of the ranking index that were read, and how many of them also needed a visit to the table. The second
+ * number is a lower bound: PostgreSQL does not count visits that find an outdated row version.
+ */
+async function rankingIndexCounters(db) {
+  const { rows } = await sql`
+    SELECT idx_tup_read::float8 AS read, idx_tup_fetch::float8 AS fetched
+    FROM pg_stat_user_indexes WHERE indexrelname = 'player_scores_ranking_idx'
+  `.execute(db);
+  return rows[0];
+}
 function statementsBetween(before, after) {
   const used = [...after.values()]
     .map(({ id, calls, ms, query }) => ({
@@ -579,15 +658,30 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
     }
   };
 
+  const explained = [];
+  const explainer = async () => {
+    const representative = representativePlayers(options);
+    await sleep(startedAt + options.warmup * 1_000 - now());
+    const isOver = () => now() >= startedAt + seconds * 1_000 || sampling.signal.aborted;
+    while (!isOver()) {
+      for (const { position, playerId } of representative) {
+        if (isOver()) return;
+        explained.push({ at: now() - startedAt, position, ...(await explainPosition(db, playerId)) });
+      }
+      await sleep(EXPLAIN_PAUSE_MS);
+    }
+  };
+
   try {
     const pending = [];
     startedAt = now() + 500;
-    const measuring = sampler();
+    const measuring = Promise.all([sampler(), values.explain && explainer()]);
     const usage = async () => ({
       app: app.usage(),
       postgres: await containerUsage(postgres),
       rabbitmq: await containerUsage(rabbitContainer),
       statements: values.statements && (await statementCounters(db)),
+      ranking: await rankingIndexCounters(db),
     });
     const usageAtStart = sleep(startedAt + options.warmup * 1_000 - now()).then(usage);
     const usageAtEnd = sleep(startedAt + seconds * 1_000 - now()).then(usage);
@@ -676,6 +770,9 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
       },
       cpuCores: { app: cores('app'), postgres: cores('postgres'), rabbitmq: cores('rabbitmq') },
       memoryMiB: { app: after.app.memory, postgres: after.postgres.memory, rabbitmq: after.rabbitmq.memory },
+      // Close to 1 when the visibility map is out of date, close to 0 right after a VACUUM.
+      tableVisitsPerIndexEntry:
+        (after.ranking.fetched - before.ranking.fetched) / (after.ranking.read - before.ranking.read || 1),
       generatorDelay: latency([...eventDelays, ...requestDelays]),
       correctness,
       // Two separate questions: is the state right, and did the load reach the app at all?
@@ -685,6 +782,7 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
     if (values.statements) {
       result.statements = statementsBetween(before.statements, after.statements);
     }
+    if (values.explain) Object.assign(result, { explained, explainedMedians: explainSummary(explained) });
     return result;
   } finally {
     sampling.abort();
@@ -702,7 +800,17 @@ function workloadStatus(options, http, noEvents) {
 
 const round = (value) => (typeof value === 'number' ? Math.round(value * 100) / 100 : value);
 const ms = ({ p50, p95, p99, max }) => [p50, p95, p99, max].map((value) => value?.toFixed(1) ?? '-').join(' / ');
-function summary({ http, events, database, cpuCores, memoryMiB, generatorDelay, correct, workload }) {
+function summary({
+  http,
+  events,
+  database,
+  tableVisitsPerIndexEntry,
+  cpuCores,
+  memoryMiB,
+  generatorDelay,
+  correct,
+  workload,
+}) {
   return {
     ...(http && {
       'HTTP requested / achieved per s': `${http.requestedRps} / ${round(http.achievedRps)}`,
@@ -719,6 +827,7 @@ function summary({ http, events, database, cpuCores, memoryMiB, generatorDelay, 
     }),
     'DB connections: max busy / pool full': `${database.maxBusyConnections} / ${round(database.poolSaturatedShare * 100)}%`,
     'DB connections: max waiting for a lock': database.maxBlockedConnections,
+    'Ranking index, all queries: entries that needed the table': `>= ${round(tableVisitsPerIndexEntry * 100)}%`,
     'CPU cores: app / postgres / rabbitmq': Object.values(cpuCores).map(round).join(' / '),
     'Memory MiB: app / postgres / rabbitmq': Object.values(memoryMiB).map(Math.round).join(' / '),
     'Generator delay p50 / p95 / p99 / max, ms': ms(generatorDelay),
@@ -779,9 +888,13 @@ try {
       console.log(`\n${name}, run ${repetition} of ${options.repeat}`, JSON.stringify(options));
       const result = await runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options);
       results.push({ profile: name, repetition, options, ...result });
-      for (const [label, value] of Object.entries(summary(result))) console.log(`  ${label.padEnd(52)} ${value}`);
+      for (const [label, value] of Object.entries(summary(result))) console.log(`  ${label.padEnd(58)} ${value}`);
       if (!result.correct) console.log('  ', result.correctness);
       if (result.statements) console.table(result.statements);
+      if (result.explainedMedians) {
+        console.log('  Position query under load, medians. The numbers above include the cost of this diagnosis.');
+        console.table(result.explainedMedians);
+      }
       if (result.events && !result.events.drained) {
         // Its events could still arrive and change the next run.
         console.error('Stopped: this run left events behind.');
