@@ -196,8 +196,9 @@ messages that wait for a delayed retry.
 2. Resolve the dead-letter queue while the old tournament is still running: fix the cause, for example a missing rate, and replay
    what should count. In the new database an old bet would be ignored as `out_of_window`, and the old result would stay wrong.
    Invalid and conflicting events are dead-lettered again; a person decides about them.
-3. Run `pnpm reconcile`, stop the app and keep the database as the archive.
-4. Start with a new database and the new dates, then start the producers.
+3. Replayed events are back in the queue, so let it run empty again. Repeat step 2 for new dead letters that should count.
+4. Run `pnpm reconcile`, stop the app and keep the database as the archive.
+5. Start with a new database and the new dates, then start the producers.
 
 ### Changing `DELIVERY_LIMIT` or `RETRY_DELAY_MS`
 

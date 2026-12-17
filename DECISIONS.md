@@ -197,8 +197,9 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   ahead.
 - **Detail:** `last_changed_at` is the latest event time among the events that count, not the time of processing. "Last
   processed" would give different ranks for the same events and could not be rebuilt from `bets`.
-- **Rolled back bets:** they count for the time, although not for the total. So a settled bet that arrives after its rollback also
-  moves `last_changed_at` and adds no points. This is deliberate: both arrival orders must end in the same state.
+- **Rolled back bets:** a rolled back bet with a win above 0 counts for the time, although not for the total. So if it is settled
+  after its rollback, it adds no points but can still move `last_changed_at`. This is deliberate: both arrival orders must end in
+  the same state. The time only moves forward. Lost bets never change it.
 - **Cost:** among equal totals, a cancelled bet can move the player down. [Issue #2](https://github.com/risenxxx/betting-tournament/issues/2)
   proposes to ignore rolled back bets completely.
 - **Source:** engineer.
