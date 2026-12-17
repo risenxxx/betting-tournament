@@ -64,9 +64,14 @@ const overrides = Object.fromEntries(
     .map(([name, value]) => [name, Number(value)]),
 );
 const names = positionals.length > 0 ? positionals : ['mixed'];
-if (names.some((name) => !Object.hasOwn(PROFILES, name)) || Object.values(overrides).some((n) => !(n >= 0))) {
-  console.error(`Usage: pnpm benchmark:mixed [${Object.keys(PROFILES).join('|')}...] [--option=number...]`);
-  console.error(`Options: ${Object.keys(DEFAULTS).join(', ')}; also --json=FILE and --statements`);
+const MAY_BE_ZERO = new Set(['events', 'rps', 'warmup', 'burst', 'hot-players', 'seed']);
+const isValid = ([name, value]) =>
+  name === 'bottom' ? value >= 0 && value <= 1 : Number.isInteger(value) && value >= (MAY_BE_ZERO.has(name) ? 0 : 1);
+if (names.some((name) => !Object.hasOwn(PROFILES, name)) || !Object.entries(overrides).every(isValid)) {
+  console.error(`Usage: pnpm benchmark:mixed [${Object.keys(PROFILES).join('|')}...] [--option=value...]`);
+  console.error(
+    `Whole numbers: ${Object.keys(DEFAULTS).join(', ')} (bottom: a share from 0 to 1); also --json=FILE and --statements`,
+  );
   process.exit(1);
 }
 
@@ -106,6 +111,9 @@ function latency(times) {
   return { p50, p95, p99, max };
 }
 
+const describe = (...fields) => fields.map(String).join(' ');
+const keyOf = ({ type, body }) => `${type} ${body.betId}`;
+
 /** Planned times in ms from the start. `rateAt` gives the rate for a second. */
 function plan(seconds, rateAt) {
   const times = [];
@@ -130,11 +138,9 @@ function planEvents(options, times) {
     let event;
     if (kind < 0.2 && recentBets.length > 0) {
       const [betId] = recentBets.splice(Math.floor(random() * recentBets.length), 1);
-      bets.get(betId).rolledBack = true;
-      event = {
-        type: 'bet.rollback',
-        body: { betId, rolledBackAt: new Date(START + 26 * 86_400_000 + n).toISOString() },
-      };
+      const rolledBackAt = new Date(START + 26 * 86_400_000 + n).toISOString();
+      bets.get(betId).rolledBackAt = rolledBackAt;
+      event = { type: 'bet.rollback', body: { betId, rolledBackAt } };
     } else {
       const betId = `run-${n}`;
       const number = Math.floor(random() * (hot > 0 && random() < 0.9 ? hot : options.players)) + 1;
@@ -142,7 +148,8 @@ function planEvents(options, times) {
       const cents = random() < 0.2 ? 0 : Math.floor(random() * 10_000) + 1;
       const digits = String(cents).padStart(3, '0');
       const settledAt = new Date(START + 25 * 86_400_000 + n).toISOString();
-      bets.set(betId, { player: `player-${number}`, units: BigInt(cents) * RATE_UNITS[currency], rolledBack: false });
+      const units = BigInt(cents) * RATE_UNITS[currency];
+      bets.set(betId, { player: `player-${number}`, currency, cents, units, settledAt, rolledBackAt: null });
       const winAmount = `${digits.slice(0, -2)}.${digits.slice(-2)}`;
       event = {
         type: 'bet.settled',
@@ -163,9 +170,8 @@ async function openLoop(startedAt, times, fire) {
   const delays = [];
   let next = 0;
   while (next < times.length) {
-    const elapsed = now() - startedAt;
-    while (next < times.length && times[next] <= elapsed) {
-      delays.push(elapsed - times[next]);
+    while (next < times.length && times[next] <= now() - startedAt) {
+      delays.push(now() - startedAt - times[next]);
       fire(next, startedAt + times[next]);
       next += 1;
     }
@@ -207,9 +213,18 @@ async function startApp(urls, options, onOutcome) {
   createInterface({ input: child.stdout }).on('line', (line) => {
     if (line.includes('"outcome"')) onOutcome(JSON.parse(line));
   });
+  const stop = async () => {
+    if (child.exitCode !== null) return;
+    child.kill('SIGTERM');
+    await Promise.race([once(child, 'exit'), sleep(10_000, undefined, { ref: false })]);
+    child.kill('SIGKILL');
+  };
   const url = `http://127.0.0.1:${port}/leaderboard`;
   for (let attempt = 0; ; attempt++) {
-    if (child.exitCode !== null || attempt > 300) throw new Error('the app did not start');
+    if (child.exitCode !== null || attempt > 300) {
+      await stop();
+      throw new Error('the app did not start');
+    }
     const ok = await fetch(url).then(
       async (response) => (await response.text(), response.ok),
       () => false,
@@ -219,19 +234,14 @@ async function startApp(urls, options, onOutcome) {
   }
   return {
     url,
+    stop,
     /** CPU seconds used so far, and resident memory in MiB. */
     usage() {
       const [time, rss] = execFileSync('ps', ['-o', 'time=,rss=', '-p', String(child.pid)], { encoding: 'utf8' })
         .trim()
         .split(/\s+/);
       const seconds = time.split(/[:-]/).reduce((total, part) => total * 60 + Number(part), 0);
-      return { cpu: seconds, memory: Number(rss) / 1024 };
-    },
-    async stop() {
-      if (child.exitCode !== null) return;
-      child.kill('SIGTERM');
-      await Promise.race([once(child, 'exit'), sleep(10_000, undefined, { ref: false })]);
-      child.kill('SIGKILL');
+      return { at: now(), cpu: seconds, memory: Number(rss) / 1024 };
     },
   };
 }
@@ -239,6 +249,7 @@ async function startApp(urls, options, onOutcome) {
 async function containerUsage(container) {
   const { output } = await container.exec(['cat', '/sys/fs/cgroup/cpu.stat', '/sys/fs/cgroup/memory.current']);
   return {
+    at: now(),
     cpu: Number(/usage_usec (\d+)/.exec(output)[1]) / 1e6,
     memory: Number(output.trim().split('\n').at(-1)) / 2 ** 20,
   };
@@ -261,12 +272,15 @@ async function seedPlayers(db, options) {
   await sql`CHECKPOINT`.execute(db);
 }
 
-/** Compares the database with the model. Reconciliation alone would not notice an event that is missing everywhere. */
-async function verify(db, rabbit, options, bets, outcomes) {
+/**
+ * Compares the database and the logged outcomes with the model. Reconciliation alone would not notice an event that is
+ * missing everywhere. `outcomes` has the final outcomes by event, so that a lost event cannot cancel out a repeated one.
+ */
+async function verify(db, rabbit, options, events, bets, outcomes) {
   const expected = new Map();
   for (let n = 1; n <= options.players; n++) expected.set(`player-${n}`, BigInt(seedCents(n, options)) * 10_000n);
-  for (const { player, units, rolledBack } of bets.values()) {
-    if (!rolledBack) expected.set(player, expected.get(player) + units);
+  for (const { player, units, rolledBackAt } of bets.values()) {
+    if (rolledBackAt === null) expected.set(player, expected.get(player) + units);
   }
   const scores = await db
     .selectFrom('player_scores')
@@ -280,24 +294,53 @@ async function verify(db, rabbit, options, bets, outcomes) {
   // A player without a row has no points.
   for (const units of expected.values()) if (units !== 0n) wrongTotals += 1;
 
-  const stored = await db.selectFrom('bets').select(['bet_id', 'status']).where('bet_id', 'like', 'run-%').execute();
-  const statuses = new Map(stored.map((row) => [row.bet_id, row.status]));
-  let missing = 0;
-  let wrongStatus = 0;
-  for (const [betId, { rolledBack }] of bets) {
-    const status = statuses.get(betId);
-    if (status === undefined) missing += 1;
-    else if (status !== (rolledBack ? 'rolled_back' : 'settled')) wrongStatus += 1;
+  const { rows: stored } = await sql`
+    SELECT bet_id, status, player_id, currency, settled_at, rolled_back_at, trim_scale(win_amount * 100)::text AS cents,
+           trim_scale(win_usd * 1000000)::text AS units
+    FROM bets WHERE bet_id LIKE 'run-%'
+  `.execute(db);
+  const storedBets = new Map(
+    stored.map((row) => [
+      row.bet_id,
+      describe(
+        row.status,
+        row.player_id,
+        row.currency,
+        row.cents,
+        row.units,
+        row.settled_at?.toISOString(),
+        row.rolled_back_at?.toISOString() ?? null,
+      ),
+    ]),
+  );
+  let missingBets = 0;
+  let wrongBets = 0;
+  for (const [betId, { player, currency, cents, units, settledAt, rolledBackAt }] of bets) {
+    const status = rolledBackAt === null ? 'settled' : 'rolled_back';
+    if (!storedBets.has(betId)) missingBets += 1;
+    else if (storedBets.get(betId) !== describe(status, player, currency, cents, units, settledAt, rolledBackAt))
+      wrongBets += 1;
   }
-  // Every distinct event changes the stored bet once. More means that a copy was applied again.
-  const distinct = bets.size + [...bets.values()].filter((bet) => bet.rolledBack).length;
+
+  const published = new Map();
+  for (const event of events) published.set(keyOf(event), (published.get(keyOf(event)) ?? 0) + 1);
+  const count = { lostDeliveries: 0, extraDeliveries: 0, notAppliedOnce: 0, unexpectedOutcomes: 0 };
+  for (const key of new Set([...published.keys(), ...outcomes.keys()])) {
+    const seen = outcomes.get(key) ?? [];
+    const difference = seen.length - (published.get(key) ?? 0);
+    if (difference < 0) count.lostDeliveries -= difference;
+    else count.extraDeliveries += difference;
+    // Every distinct event changes the stored bet exactly once.
+    if (seen.filter((outcome) => outcome === 'applied').length !== 1) count.notAppliedOnce += 1;
+    count.unexpectedOutcomes += seen.filter((outcome) => outcome !== 'applied' && outcome !== 'duplicate').length;
+  }
   const { messageCount: deadLetters } = await rabbit.queueDeclare({ queue: DEAD_LETTER_QUEUE, passive: true });
   return {
     wrongTotals,
-    missingBets: missing,
-    wrongStatus,
-    unknownBets: statuses.size - (bets.size - missing),
-    appliedMoreThanOnce: (outcomes.applied ?? 0) - distinct,
+    missingBets,
+    wrongBets,
+    unknownBets: storedBets.size - (bets.size - missingBets),
+    ...count,
     deadLetters,
     reconciliationMismatches: (await findMismatches(db)).length,
   };
@@ -325,8 +368,18 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
     return random() < 0.2 ? undefined : `player-${Math.floor(random() * options.players) + 1}`;
   });
 
-  const http = { ok: 0, serverErrors: 0, timeouts: 0, connectionErrors: 0, notSent: 0, latencies: [], measured: 0 };
+  const http = {
+    ok: 0,
+    okInPhase: 0,
+    serverErrors: 0,
+    timeouts: 0,
+    connectionErrors: 0,
+    notSent: 0,
+    latencies: [],
+    measured: 0,
+  };
   const outcomes = {};
+  const finalOutcomes = new Map(); // by event
   const eventLatencies = [];
   const waiting = new Map(); // planned time of events that are not processed yet
   const progress = { confirmed: 0, confirmedInPhase: 0, publishErrors: 0, finished: 0, finishedInPhase: 0, lastAt: 0 };
@@ -340,6 +393,7 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
     progress.lastAt = time;
     if (inPhase(time)) progress.finishedInPhase += 1;
     const key = `${event} ${betId}`;
+    finalOutcomes.set(key, [...(finalOutcomes.get(key) ?? []), outcome]);
     const planned = waiting.get(key);
     if (planned === undefined) return;
     waiting.delete(key);
@@ -366,8 +420,12 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
     }
     open += 1;
     return new Promise((resolve) => {
+      let finished = false;
       const done = (result) => {
+        if (finished) return;
+        finished = true;
         open -= 1;
+        if (result === 'ok' && inPhase(now())) http.okInPhase += 1;
         if (measured) {
           http[result] += 1;
           if (result !== 'connectionErrors') http.latencies.push(now() - planned);
@@ -376,12 +434,15 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
       };
       const headers = playerId === undefined ? {} : { 'x-player-id': playerId };
       const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+      const fail = () => done(signal.aborted ? 'timeouts' : 'connectionErrors');
       const req = get(app.url, { agent, headers, signal }, (response) => {
         response.resume();
         response.on('end', () => done(response.statusCode === 200 ? 'ok' : 'serverErrors'));
-        response.on('error', () => {}); // reported by the request
+        // Also after an interrupted body, which does not always fail the request.
+        response.on('error', fail);
+        response.on('close', fail);
       });
-      req.on('error', () => done(signal.aborted ? 'timeouts' : 'connectionErrors'));
+      req.on('error', fail);
     });
   };
 
@@ -418,25 +479,27 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
 
     const [eventDelays, requestDelays] = await Promise.all([
       openLoop(startedAt, eventTimes, (n, planned) => {
-        const { type, body, copy } = events[n];
-        if (!copy) waiting.set(`${type} ${body.betId}`, planned);
+        if (!events[n].copy) waiting.set(keyOf(events[n]), planned);
         pending.push(publish(events[n]));
       }),
       openLoop(startedAt, requestTimes, (n, planned) => pending.push(request(players[n], planned))),
     ]);
     const [before, after] = await Promise.all([usageAtStart, usageAtEnd]);
     const stoppedAt = startedAt + seconds * 1_000;
-    await Promise.all(pending);
-
-    const deadline = now() + options['drain-timeout'] * 1_000;
+    const deadline = stoppedAt + options['drain-timeout'] * 1_000;
+    const answered = await Promise.race([
+      Promise.all(pending).then(() => true),
+      sleep(deadline - now(), false, { ref: false }),
+    ]);
     while (progress.finished < progress.confirmed && now() < deadline) await sleep(50);
-    const drained = progress.finished >= progress.confirmed;
     // Ask the broker too: this number lags some seconds behind, so wait for it.
     let queue;
     do {
       await sleep(500);
       const { output } = await rabbitContainer.exec([
         'rabbitmqctl',
+        '--timeout',
+        '10',
         '--quiet',
         '--no-table-headers',
         'list_queues',
@@ -450,23 +513,24 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
         ?.split('\t')
         .slice(1)
         .map(Number);
-    } while (queue?.some((count) => count > 0) && now() < deadline);
+    } while (!queue?.every((count) => count === 0) && now() < deadline);
+    const drained = answered && progress.finished >= progress.confirmed && !!queue?.every((count) => count === 0);
     sampling.abort();
     await measuring;
 
     const correctness = {
       publishErrors: progress.publishErrors,
-      notProcessed: progress.confirmed - progress.finished,
+      notConfirmed: events.length - progress.confirmed - progress.publishErrors,
       leftInQueue: queue ? queue[0] + queue[1] : 'unknown',
-      ...(await verify(db, rabbit, options, bets, outcomes)),
+      ...(await verify(db, rabbit, options, events, bets, finalOutcomes)),
     };
     const phase = samples.filter(({ at }) => inPhase(at));
     const maximum = (name, list = samples) => Math.max(0, ...list.map((sample) => sample[name]));
-    const cores = (name) => (after[name].cpu - before[name].cpu) / options.duration;
+    const cores = (name) => ((after[name].cpu - before[name].cpu) * 1_000) / (after[name].at - before[name].at);
     const result = {
       http: options.rps > 0 && {
         requestedRps: options.rps,
-        achievedRps: http.ok / options.duration,
+        achievedRps: http.okInPhase / options.duration,
         ...latency(http.latencies),
         errorRate: 1 - http.ok / http.measured,
         serverErrors: http.serverErrors,
@@ -508,8 +572,8 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
   } finally {
     sampling.abort();
     agent.destroy();
-    await publisher.close();
     await app.stop();
+    await publisher.close();
   }
 }
 
@@ -542,31 +606,27 @@ function summary({ http, events, database, cpuCores, memoryMiB, generatorDelay, 
 const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();
 const postgresImage = 'postgres:19.0-alpine3.25';
 const rabbitImage = 'rabbitmq:4.4.2-management-alpine';
-const started = [];
-const start = async (container) => {
-  const running = await container.start();
-  started.push(running);
-  return running;
-};
+let started = [];
 let rabbit;
 let db;
 try {
-  const [postgres, rabbitContainer] = await Promise.all([
-    start(
-      new GenericContainer(postgresImage)
-        .withEnvironment({ POSTGRES_PASSWORD: 'benchmark' })
-        .withExposedPorts(5432)
-        .withCommand(
-          values.statements ? ['postgres', '-c', 'shared_preload_libraries=pg_stat_statements'] : ['postgres'],
-        )
-        .withWaitStrategy(Wait.forLogMessage(/ready to accept connections/, 2)),
-    ),
-    start(
-      new GenericContainer(rabbitImage)
-        .withExposedPorts(5672)
-        .withWaitStrategy(Wait.forLogMessage(/Server startup complete/)),
-    ),
+  const starting = await Promise.allSettled([
+    new GenericContainer(postgresImage)
+      .withEnvironment({ POSTGRES_PASSWORD: 'benchmark' })
+      .withExposedPorts(5432)
+      .withCommand(values.statements ? ['postgres', '-c', 'shared_preload_libraries=pg_stat_statements'] : ['postgres'])
+      .withWaitStrategy(Wait.forLogMessage(/ready to accept connections/, 2))
+      .start(),
+    new GenericContainer(rabbitImage)
+      .withExposedPorts(5672)
+      .withWaitStrategy(Wait.forLogMessage(/Server startup complete/))
+      .start(),
   ]);
+  // Both have finished starting here, so a failure of one cannot leave the other behind.
+  started = starting.filter(({ status }) => status === 'fulfilled').map(({ value }) => value);
+  const failure = starting.find(({ status }) => status === 'rejected');
+  if (failure) throw failure.reason;
+  const [postgres, rabbitContainer] = started;
   const database = `postgres://postgres:benchmark@${postgres.getHost()}:${postgres.getMappedPort(5432)}/postgres`;
   const urls = {
     database,
@@ -590,7 +650,7 @@ try {
   console.log(environment);
 
   const results = [];
-  for (const name of names) {
+  measuring: for (const name of names) {
     const options = { ...DEFAULTS, ...PROFILES[name], ...overrides };
     for (let repetition = 1; repetition <= options.repeat; repetition++) {
       console.log(`\n${name}, run ${repetition} of ${options.repeat}`, JSON.stringify(options));
@@ -599,12 +659,16 @@ try {
       for (const [label, value] of Object.entries(summary(result))) console.log(`  ${label.padEnd(52)} ${value}`);
       if (!result.correct) console.log('  ', result.correctness);
       if (result.statements) console.table(result.statements);
+      if (result.events && !result.events.drained) {
+        // Its events could still arrive and change the next run.
+        console.error('Stopped: this run left events behind.');
+        break measuring;
+      }
     }
   }
   if (values.json) writeFileSync(values.json, `${JSON.stringify({ environment, results }, null, 2)}\n`);
   if (results.some(({ correct }) => !correct)) process.exitCode = 1;
 } finally {
-  await db?.destroy();
-  await rabbit?.close();
-  await Promise.all(started.map((container) => container.stop()));
+  await Promise.allSettled([db?.destroy(), rabbit?.close()]);
+  await Promise.allSettled(started.map((container) => container.stop()));
 }
