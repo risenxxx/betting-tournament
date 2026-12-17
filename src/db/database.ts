@@ -1,0 +1,55 @@
+import { type ColumnType, type Generated, Kysely, PostgresDialect } from 'kysely';
+import { Pool } from 'pg';
+
+/** `numeric` columns are read as strings (the `pg` default) and must stay strings. */
+type Timestamptz = ColumnType<Date, string, string>;
+type NullableTimestamptz = ColumnType<Date | null, string | null | undefined, string | null>;
+
+/**
+ * Source of truth. The nullable columns are null only for a tombstone: a rollback
+ * whose `bet.settled` has not arrived yet.
+ */
+export interface BetsTable {
+  bet_id: string;
+  player_id: string | null;
+  currency: string | null;
+  stake: string | null;
+  win_amount: string | null;
+  rate_applied: string | null;
+  win_usd: string | null;
+  status: 'settled' | 'rolled_back';
+  settled_at: NullableTimestamptz;
+  rolled_back_at: NullableTimestamptz;
+  payload_hash: string | null;
+  created_at: Generated<Date>;
+}
+
+/** Projection of `bets`; see scoring/reconcile.ts. */
+export interface PlayerScoresTable {
+  player_id: string;
+  total_usd: string;
+  last_changed_at: Timestamptz;
+}
+
+/** One row: the window this database was created for. */
+export interface TournamentTable {
+  id: Generated<boolean>;
+  starts_at: Timestamptz;
+  ends_at: Timestamptz;
+}
+
+export interface Database {
+  bets: BetsTable;
+  player_scores: PlayerScoresTable;
+  tournament: TournamentTable;
+}
+
+export type Db = Kysely<Database>;
+export const DB = Symbol('DB');
+
+export function createDb(connectionString: string, onIdleClientError: (error: Error) => void = console.error): Db {
+  const pool = new Pool({ connectionString, max: 20, connectionTimeoutMillis: 5_000 });
+  // Without a listener, a connection dropped while idle would crash the process.
+  pool.on('error', onIdleClientError);
+  return new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
+}
