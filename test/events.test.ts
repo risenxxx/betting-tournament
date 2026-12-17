@@ -13,6 +13,8 @@ describe('bet.settled schema', () => {
     ['a missing integer part', '.5'],
     ['an empty string', ''],
     ['surrounding text', '10 USD'],
+    ['19 digits', '1234567890123456789'],
+    ['19 decimal places', '0.1234567890123456789'],
   ])('rejects %s as winAmount', (_, winAmount) => {
     expect(() => parseBetEvent('bet.settled', { ...settled(), winAmount })).toThrow(RejectedEventError);
   });
@@ -32,6 +34,10 @@ describe('bet.settled schema', () => {
     },
   );
 
+  it.each(['eur', 'EU', 'EUR ', ' EUR', 'EUR;'])('rejects "%s" as currency', (currency) => {
+    expect(() => parseBetEvent('bet.settled', { ...settled(), currency })).toThrow(RejectedEventError);
+  });
+
   it('rejects an unknown event type', () => {
     expect(() => parseBetEvent('bet.placed', settled())).toThrow(RejectedEventError);
   });
@@ -40,6 +46,12 @@ describe('bet.settled schema', () => {
     const winAmount = '123456789012345678.123456789012345678';
     expect(BetSettled.parse(settled({ winAmount })).winAmount).toBe(winAmount);
   });
+});
+
+it('converts a time to UTC and keeps its milliseconds', () => {
+  expect(BetSettled.parse(settled({ settledAt: '2026-01-10T02:00:00.987+02:00' })).settledAt).toBe(
+    '2026-01-10T00:00:00.987Z',
+  );
 });
 
 describe('payloadHash', () => {
@@ -56,6 +68,7 @@ describe('payloadHash', () => {
     const original = hash({ winAmount: '10', settledAt: '2026-01-10T00:00:00Z' });
     expect(hash({ winAmount: '10.00', settledAt: '2026-01-10T02:00:00.000+02:00' })).toBe(original);
     expect(hash({ winAmount: '100' })).not.toBe(original);
+    expect(hash({ winAmount: '10.50' })).toBe(hash({ winAmount: '10.5' }));
   });
 
   it.each<Partial<BetSettled>>([
@@ -87,6 +100,7 @@ describe('configuration', () => {
     ['a timeout that PostgreSQL cannot store', { STATEMENT_TIMEOUT_MS: '2147483648' }],
     ['a lock timeout that the statement timeout hides', { LOCK_TIMEOUT_MS: '5000', STATEMENT_TIMEOUT_MS: '5000' }],
     ['an inverted window', { TOURNAMENT_END: '2025-01-01T00:00:00Z' }],
+    ['an empty window', { TOURNAMENT_END: env.TOURNAMENT_START }],
     ['a window that PostgreSQL cannot store', { TOURNAMENT_START: '0000-01-01T00:00:00Z' }],
     // AMQP sends the prefetch count as 16 bits. Above that, the app would run without a consumer.
     ['a prefetch count above 65535', { PREFETCH: '65536' }],
@@ -99,10 +113,10 @@ describe('configuration', () => {
     // Rates are decimal strings, also the USD one.
     ['a numeric USD rate', { USD_RATES: '{"USD":1}' }],
   ])('rejects %s', (_, change) => {
-    expect(Env.safeParse(env).success).toBe(true);
     expect(Env.safeParse({ ...env, ...change }).success).toBe(false);
   });
 
+  // The first one is `env` itself: the cases above fail only because of their change.
   // DECISIONS 4: "equal to 1", so every spelling of 1 that the decimal format allows.
   it.each(['{"USD":"1"}', '{"USD":"1.00","EUR":"1.08"}', '{"USD":"1.0"}', '{"USD":"1.000000000000000000"}'])(
     'accepts USD_RATES %s',
