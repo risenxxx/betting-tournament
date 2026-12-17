@@ -329,17 +329,22 @@ person.
 
 ### 16. Who reviews the code?
 
-Four different things are easily mixed up:
+Five different things are easily mixed up:
 
 | Kind                                                         | Status in this repository                                                             |
 | ------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
 | Review by the engineer responsible for the implementation    | Done for the initial implementation and its tests. Required before every merge        |
 | Independent review by a second person                        | Not done. Nobody else has checked this code                                           |
 | Independent AI-assisted review, in a context of its own      | Claude Code agents and Codex reviewed the initial implementation. Findings are claims |
+| Third-party AI review: CodeRabbit                            | Comments on pull requests, in addition to the reviews above. Findings are claims      |
 | Automated verification: lint, types, tests, mutations, smoke | Runs in CI on every pull request                                                      |
 
 In a team, paths that move money (scoring, rollback, currency conversion, migrations) would need code-owner approval from a
 second person. Automated checks and AI reviews reduce the risk of its absence, but do not replace it.
+
+CodeRabbit is a second opinion from outside: it does not share the instructions, the agents or the conversation that produced the
+change. It does not approve anything, and a pull request can be merged without waiting for it. In a company, an internal review
+agent could have this role, for example one that knows the standards of the company and keeps private code inside.
 
 ### 18. How is the code built without the Nest CLI?
 
