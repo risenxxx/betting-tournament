@@ -97,6 +97,7 @@ const SAMPLE_MS = 250;
 
 const now = () => performance.timeOrigin + performance.now();
 const seedCents = (n, options) => 100 + ((n * 7_919 + options.seed) % options['distinct-totals']);
+const seedTime = (n) => START + ((n * 104_729) % 2_000_000) * 1_000;
 
 function randomFrom(seed) {
   let state = seed >>> 0;
@@ -282,6 +283,94 @@ async function seedPlayers(db, options) {
   await sql`CHECKPOINT`.execute(db);
 }
 
+/** All players in the order of the leaderboard, from the model alone. Every seeded player has at least 1 point. */
+function expectedRanking(options, bets) {
+  const players = new Map();
+  for (let n = 1; n <= options.players; n++) {
+    players.set(`player-${n}`, { units: BigInt(seedCents(n, options)) * 10_000n, changedAt: seedTime(n) });
+  }
+  for (const { player, units, settledAt, rolledBackAt } of bets.values()) {
+    if (rolledBackAt !== null || units === 0n) continue;
+    const score = players.get(player);
+    score.units += units;
+    score.changedAt = Math.max(score.changedAt, Date.parse(settledAt));
+  }
+  return [...players]
+    .map(([playerId, { units, changedAt }]) => ({ playerId, units, changedAt }))
+    .toSorted((a, b) => {
+      if (a.units !== b.units) return a.units > b.units ? -1 : 1;
+      return a.changedAt - b.changedAt || (a.playerId < b.playerId ? -1 : 1);
+    })
+    .map(({ playerId, units }, index) => ({ rank: index + 1, playerId, points: String(units / 1_000_000n) }));
+}
+
+/** Asks for players all over the ranking when nothing changes any more. Returns the number of wrong answers. */
+async function verifyLeaderboard(url, options, bets) {
+  const ranking = expectedRanking(options, bets);
+  const top = JSON.stringify(ranking.slice(0, 100));
+  const random = randomFrom(options.seed + 2);
+  const ranks = new Set([1, 2, 99, 100, 101, 102, ranking.length - 1, ranking.length]);
+  for (let n = 0; n < 100; n++) ranks.add(Math.floor(random() * ranking.length) + 1);
+  let wrong = 0;
+  for (const rank of ranks) {
+    const expected = ranking[rank - 1];
+    if (expected === undefined) continue; // fewer players than that
+    const response = await fetch(url, { headers: { 'x-player-id': expected.playerId } });
+    const body = response.ok ? await response.json() : {};
+    const matches = body.me?.rank === rank && body.me.points === expected.points && sameTop(body.top, top);
+    if (!matches) wrong += 1;
+  }
+  return wrong;
+}
+const sameTop = (top, expected) =>
+  JSON.stringify(top?.map(({ rank, playerId, points }) => ({ rank, playerId, points }))) === expected;
+
+/** What every answer must fulfil while scores change. Cheap, and done after the latency is taken. */
+function isPlausible(text, playerId, options) {
+  const { top, me } = JSON.parse(text);
+  if (top.length !== Math.min(100, options.players)) return false;
+  for (const [index, row] of top.entries()) {
+    if (row.rank !== index + 1) return false;
+    if (index > 0 && BigInt(row.points) > BigInt(top[index - 1].points)) return false;
+  }
+  if (playerId === undefined) return me === null;
+  const inTop = top.find((row) => row.playerId === playerId);
+  if (inTop) return me.rank === inTop.rank && me.points === inTop.points;
+  return me.rank > top.length && me.rank <= options.players && BigInt(me.points) <= BigInt(top.at(-1).points);
+}
+
+/** The SQL statements of the app so far. The benchmark itself only sends monitoring queries meanwhile, which are left out. */
+async function statementCounters(db) {
+  const { rows } = await sql`
+    SELECT queryid::text AS id, sum(calls)::float8 AS calls, sum(total_exec_time)::float8 AS ms,
+           left(regexp_replace(min(query), '\\s+', ' ', 'g'), 100) AS query
+    FROM pg_stat_statements
+    WHERE query NOT LIKE '%pg_stat_%'
+    GROUP BY queryid
+  `.execute(db);
+  return new Map(rows.map((row) => [row.id, row]));
+}
+function statementsBetween(before, after) {
+  const used = [...after.values()]
+    .map(({ id, calls, ms, query }) => ({
+      calls: calls - (before.get(id)?.calls ?? 0),
+      ms: ms - (before.get(id)?.ms ?? 0),
+      query,
+    }))
+    .filter(({ calls }) => calls > 0);
+  const total = used.reduce((sum, { ms }) => sum + ms, 0);
+  return used
+    .toSorted((a, b) => b.ms - a.ms)
+    .slice(0, 10)
+    .map(({ calls, ms, query }) => ({
+      calls,
+      total_ms: Math.round(ms),
+      mean_ms: Number((ms / calls).toFixed(3)),
+      share: `${((ms / total) * 100).toFixed(1)}%`,
+      query,
+    }));
+}
+
 /**
  * Compares the database and the logged outcomes with the model. Reconciliation alone would not notice an event that is
  * missing everywhere. `outcomes` has the final outcomes by event, so that a lost event cannot cancel out a repeated one.
@@ -386,6 +475,7 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
     timeouts: 0,
     connectionErrors: 0,
     notSent: 0,
+    wrongAnswers: 0,
     latencies: [],
     measured: 0,
   };
@@ -449,8 +539,13 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
       const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
       const fail = () => done(signal.aborted ? 'timeouts' : 'connectionErrors');
       const req = get(app.url, { agent, headers, signal }, (response) => {
-        response.resume();
-        response.on('end', () => done(response.statusCode === 200 ? 'ok' : 'serverErrors'));
+        let text = '';
+        response.setEncoding('utf8');
+        response.on('data', (chunk) => (text += chunk));
+        response.on('end', () => {
+          done(response.statusCode === 200 ? 'ok' : 'serverErrors');
+          if (response.statusCode === 200 && !isPlausible(text, playerId, options)) http.wrongAnswers += 1;
+        });
         // Also after an interrupted body, which does not always fail the request.
         response.on('error', fail);
         response.on('close', fail);
@@ -478,7 +573,6 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
   };
 
   try {
-    if (values.statements) await sql`SELECT pg_stat_statements_reset()`.execute(db);
     const pending = [];
     startedAt = now() + 500;
     const measuring = sampler();
@@ -486,6 +580,7 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
       app: app.usage(),
       postgres: await containerUsage(postgres),
       rabbitmq: await containerUsage(rabbitContainer),
+      statements: values.statements && (await statementCounters(db)),
     });
     const usageAtStart = sleep(startedAt + options.warmup * 1_000 - now()).then(usage);
     const usageAtEnd = sleep(startedAt + seconds * 1_000 - now()).then(usage);
@@ -539,6 +634,8 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
       notConfirmed: events.length - progress.confirmed - progress.publishErrors,
       leftInQueue: queue ? queue[0] + queue[1] : 'unknown',
       ...(await verify(db, rabbit, options, events, bets, finalOutcomes)),
+      wrongAnswersUnderLoad: http.wrongAnswers,
+      wrongAnswersAfterwards: await verifyLeaderboard(app.url, options, bets),
     };
     const phase = samples.filter(({ at }) => inPhase(at));
     const maximum = (name, list = samples) => Math.max(0, ...list.map((sample) => sample[name]));
@@ -563,7 +660,7 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
         maxReady: maximum('ready'),
         maxOutstanding: maximum('outstanding'),
         drained,
-        drainSeconds: drained ? Math.max(0, progress.lastAt - stoppedAt) / 1_000 : null,
+        lastOutcomeSeconds: drained ? Math.max(0, progress.lastAt - stoppedAt) / 1_000 : null,
       },
       database: {
         maxBusyConnections: maximum('busy', phase),
@@ -574,15 +671,12 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
       memoryMiB: { app: after.app.memory, postgres: after.postgres.memory, rabbitmq: after.rabbitmq.memory },
       generatorDelay: latency([...eventDelays, ...requestDelays]),
       correctness,
+      // Two separate questions: is the state right, and did the load reach the app at all?
       correct: drained && Object.values(correctness).every((count) => count === 0),
+      workload: workloadStatus(options, http, events.length > 0 && progress.finishedInPhase === 0),
     };
     if (values.statements) {
-      const { rows } = await sql`
-        SELECT calls, round(total_exec_time) AS total_ms, round(mean_exec_time::numeric, 3) AS mean_ms,
-               left(regexp_replace(query, '\\s+', ' ', 'g'), 100) AS query
-        FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10
-      `.execute(db);
-      result.statements = rows;
+      result.statements = statementsBetween(before.statements, after.statements);
     }
     return result;
   } finally {
@@ -593,9 +687,15 @@ async function runOnce({ urls, postgres, rabbitContainer, rabbit, db }, options)
   }
 }
 
+/** Errors under overload are a result, see the error rate. A load that never got through is not a measurement. */
+function workloadStatus(options, http, noEvents) {
+  if ((options.rps > 0 && http.ok === 0) || noEvents) return 'failed';
+  return http.ok === http.measured ? 'complete' : 'with errors';
+}
+
 const round = (value) => (typeof value === 'number' ? Math.round(value * 100) / 100 : value);
 const ms = ({ p50, p95, p99, max }) => [p50, p95, p99, max].map((value) => value?.toFixed(1) ?? '-').join(' / ');
-function summary({ http, events, database, cpuCores, memoryMiB, generatorDelay, correct }) {
+function summary({ http, events, database, cpuCores, memoryMiB, generatorDelay, correct, workload }) {
   return {
     ...(http && {
       'HTTP requested / achieved per s': `${http.requestedRps} / ${round(http.achievedRps)}`,
@@ -608,14 +708,15 @@ function summary({ http, events, database, cpuCores, memoryMiB, generatorDelay, 
       'Event p50 / p95 / p99 / max, ms': ms(events),
       'Event outcomes': JSON.stringify(events.outcomes),
       'Backlog: max ready / max not processed': `${events.maxReady} / ${events.maxOutstanding}`,
-      'Drain after the last event, s': events.drained ? round(events.drainSeconds) : 'not drained',
+      'Last outcome after the end of the load, s': events.drained ? round(events.lastOutcomeSeconds) : 'not drained',
     }),
     'DB connections: max busy / pool full': `${database.maxBusyConnections} / ${round(database.poolSaturatedShare * 100)}%`,
     'DB connections: max waiting for a lock': database.maxBlockedConnections,
     'CPU cores: app / postgres / rabbitmq': Object.values(cpuCores).map(round).join(' / '),
     'Memory MiB: app / postgres / rabbitmq': Object.values(memoryMiB).map(Math.round).join(' / '),
     'Generator delay p50 / p95 / p99 / max, ms': ms(generatorDelay),
-    'Final state': correct ? 'correct' : 'WRONG',
+    Workload: workload === 'failed' ? 'FAILED, the numbers above mean nothing' : workload,
+    'Final state and answers': correct ? 'correct' : 'WRONG',
   };
 }
 
@@ -682,7 +783,7 @@ try {
     }
   }
   if (values.json) writeFileSync(values.json, `${JSON.stringify({ environment, results }, null, 2)}\n`);
-  if (results.some(({ correct }) => !correct)) process.exitCode = 1;
+  if (results.some(({ correct, workload }) => !correct || workload === 'failed')) process.exitCode = 1;
 } finally {
   await Promise.allSettled([db?.destroy(), rabbit?.close()]);
   await Promise.allSettled(started.map((container) => container.stop()));
