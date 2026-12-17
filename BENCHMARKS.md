@@ -1,0 +1,71 @@
+# Load test
+
+`pnpm benchmark:mixed [profile...] [--option=value...]` runs the whole application under load. It needs Docker and nothing else: it starts its own PostgreSQL and RabbitMQ containers and removes them at the end. It never reads `.env`. It is optional and not part of CI, because the numbers depend on the machine.
+
+```sh
+pnpm benchmark:mixed smoke                          # 7 seconds, to see that it works
+pnpm benchmark:mixed mixed contention --repeat=3
+pnpm benchmark:mixed read --players=500000 --rps=100 --json=result.json
+pnpm benchmark:mixed mixed --statements             # also the most expensive SQL statements
+```
+
+## Summary
+
+Measured on 2026-12-17 with one app instance. These are results of one laptop, not guarantees.
+
+- **The position of a player is the limit for reads.** This one query used 95-99% of the SQL time in `mixed`, `contention` and `large`. It counts all players ahead, so its cost grows with the number of players: 16 ms on average with 100,000 players, 52 ms with 300,000 and 96 ms with 1,000,000. With 1,000,000 players, 50 requests per second keep 4 CPU cores of PostgreSQL busy.
+- **Reading the top 100 is not a problem:** 0.06-0.14 ms.
+- **Writes are cheap, but not steady.** 1,000 events per second need about half a CPU core of PostgreSQL. In a burst, one instance processed about 1,600-1,900 events per second. From 1,000 events per second on, processing sometimes pauses and a backlog of up to 3,200 events builds up and drains again. This also happens without any reads.
+- **The final state was correct in every run.** No event was lost, counted twice or dead-lettered.
+
+## Results
+
+Latency is p50 / p95 / p99 in ms. HTTP had no errors or timeouts and reached the requested rate in every run. Profiles with three runs show the range.
+
+| Profile                       |   Players |                 Events/s | Requests/s | HTTP latency              | Event latency                           |  Max. backlog | PostgreSQL CPU cores |
+| ----------------------------- | --------: | -----------------------: | ---------: | ------------------------- | --------------------------------------- | ------------: | -------------------: |
+| `read`                        |   100,000 |                        0 |         50 | 10 / 18 / 22              |                                         |               |                  0.3 |
+| `bottom`                      |   100,000 |                        0 |         50 | 10 / 11 / 12              |                                         |               |                  0.4 |
+| `write`                       |   100,000 |                      500 |          0 |                           | 4 / 9 / 31                              |            31 |                  0.2 |
+| `mixed` (3 runs)              |   100,000 |                      500 |        100 | 15 / 31-32 / 35-36        | 5 / 11-19 / 57-162                      |        33-115 |                  1.4 |
+| `hot`                         |   100,000 |                      500 |         50 | 11 / 23 / 26              | 4 / 64 / 165                            |            50 |                  0.7 |
+| `ties`                        |   100,000 |                      100 |         50 | 13 / 26 / 30              | 6 / 11 / 15                             |             0 |                  0.6 |
+| `burst` (3 runs)              |   100,000 | 200, then 3,000 for 10 s |         50 | 14-15 / 31 / 40-44        | 2,300-3,200 / 5,900-7,700 / 6,300-8,000 | 11,300-13,500 |                  0.9 |
+| `contention` (3 runs)         |   300,000 |                    1,000 |        100 | 26-45 / 102-119 / 125-172 | 8-12 / 238-2,451 / 707-3,056            |     880-3,200 |              3.7-4.9 |
+| `contention --rps=0` (3 runs) |   300,000 |                    1,000 |          0 |                           | 6 / 11-516 / 401-1,587                  |     790-2,080 |                  0.5 |
+| `large`                       | 1,000,000 |                      100 |         50 | 81 / 197 / 217            | 7 / 15 / 22                             |             0 |                  4.0 |
+
+The backlog is the highest number of ready messages. In addition, up to 10 messages (`PREFETCH`) are delivered and not acknowledged. After each run the queue was empty within 0.1 s, also after the burst, which ends 30 s before the run does.
+
+### What is known and what is not
+
+Measured:
+
+- The position query dominates the SQL time (`--statements`). Reads become slower with the number of players and while events are processed: p95 is 18 ms without events and 31 ms in `mixed`, which also has twice the requests.
+- The pauses of processing do not need HTTP traffic. They come at a load of PostgreSQL of about half a core, so a lack of CPU does not explain them. With reads, the median of the p95 is higher, but the runs differ a lot.
+- Waiting for a score row is rare: at most 1 blocked connection in `contention` and 4 in `hot`, where five players get 90% of the bets. The pool of 20 connections was full in less than 1% of the samples.
+
+Not proven: the pauses look like waiting for the disk, for example checkpoints of PostgreSQL with default settings or the log of the RabbitMQ queue, on the virtual disk of Docker. Neither was measured.
+
+`mixed` is within the limit of DECISIONS.md, entry 14 (position queries of about 50 ms at p95). `contention` and `large` are above it.
+
+## Method
+
+- **Own runner instead of k6 or autocannon.** k6 cannot publish to RabbitMQ without a custom build, and autocannon waits for a response before it sends the next request. Neither can check the scores afterwards.
+- **Open loop.** Every request and event has a planned time, and latency counts from it. A slow response does not delay the next request and cannot hide the waiting (coordinated omission). The delay of the generator itself was 1.1-1.6 ms at p95.
+- **Event latency** ends with the log line of the app, after the commit. The confirmation of the broker for a publish is not counted as processing. Copies are not measured separately.
+- **Load.** About 80% settlements (a fifth of them lost), 15% rollbacks and 5% copies, with a fixed seed. 20% of the requests ask for one of the last 100 players, the others mostly for a random one, some without a player. The first 10 s are warm-up and not measured.
+- **Correctness.** After each run, every bet and every total is compared with a model that counts in integers, every event must have its outcome in the log exactly once per delivery, the dead-letter queue must be empty and reconciliation must find nothing. Reconciliation alone is not enough: it does not notice an event that is missing in both tables.
+
+## Environment
+
+- Apple M3 Max with 14 cores and 36 GiB, OrbStack 29.8.2 with 8 CPUs and 24 GiB for containers. Generator, app and containers share the machine.
+- Node.js 26.15.0, `postgres:19.0-alpine3.25` and `rabbitmq:4.4.2-management-alpine` with default settings and no resource limits.
+- One app instance, `PREFETCH=10`, 20 database connections.
+- Application code of commit `13b14fb`.
+
+## Limitations
+
+- The load generator and the services share one machine, so their CPU use affects each other. There is no network latency.
+- Each profile ran for one or two minutes. This says nothing about the growth of the tables over days.
+- Most profiles ran once. Their numbers show the order of magnitude, not small differences.

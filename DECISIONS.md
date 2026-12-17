@@ -269,6 +269,8 @@ delivery order. Times that were stored before this rule stay, because earlier on
 | 1,000,000 | top 100 + rank 500,000   | 37.2 ms | 41.1 ms | 42.1 ms |
 | 1,000,000 | top 100 + rank 1,000,000 | 71.7 ms | 78.8 ms | 80.3 ms |
 
+- **Under load:** [BENCHMARKS.md](BENCHMARKS.md). The position query takes nearly all of the SQL time of mixed traffic.
+
 - **Source:** engineer.
 
 ### 14. Why not a Redis sorted set?
