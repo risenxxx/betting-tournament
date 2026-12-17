@@ -113,24 +113,28 @@ it('breaks ties by the earlier change, then by player id', async () => {
   }
 });
 
-// DECISIONS 11: the latest rollback counts, so a later copy moves the player behind an equal total.
-it('moves a player behind an equal total when a rollback comes again later', async () => {
+// DECISIONS 11: the earliest rollback counts, so repeating a cancellation cannot cost the player a rank.
+it('keeps a player ahead of an equal total when a rollback comes again with a later time', async () => {
   for (const playerId of ['alice', 'bob']) {
     await win(playerId, '10');
     await win(playerId, '5', 1);
   }
-  await scoring.rollback(rollback({ betId: 'alice-5-1', rolledBackAt: at(60) }));
-  await scoring.rollback(rollback({ betId: 'bob-5-1', rolledBackAt: at(30) }));
-  expect((await get()).body.top.map((row: { playerId: string }) => row.playerId)).toEqual(['bob', 'alice']);
+  const order = async () => (await get()).body.top.map((row: { playerId: string }) => row.playerId);
+  await scoring.rollback(rollback({ betId: 'alice-5-1', rolledBackAt: at(30) }));
+  await scoring.rollback(rollback({ betId: 'bob-5-1', rolledBackAt: at(60) }));
+  expect(await order()).toEqual(['alice', 'bob']);
 
-  await scoring.rollback(rollback({ betId: 'bob-5-1', rolledBackAt: at(90) }));
-  expect((await get('bob')).body).toEqual({
+  await scoring.rollback(rollback({ betId: 'alice-5-1', rolledBackAt: at(90) }));
+  expect((await get('alice')).body).toEqual({
     top: [
       { rank: 1, playerId: 'alice', points: '10' },
       { rank: 2, playerId: 'bob', points: '10' },
     ],
-    me: { rank: 2, points: '10' },
+    me: { rank: 1, points: '10' },
   });
+  // An earlier copy that arrives last gives the same result as if it had come first.
+  await scoring.rollback(rollback({ betId: 'bob-5-1', rolledBackAt: at(20) }));
+  expect(await order()).toEqual(['bob', 'alice']);
 });
 
 // DECISIONS 2 and 20: floor of the exact total, as an integer string without a fraction.

@@ -73,8 +73,9 @@ function referenceScores(bets: Bet[]) {
     if (!bet.inWindow || bet.winCents === 0n) continue;
     const player = players.get(bet.playerId) ?? { total: 0n, changedAt: 0 };
     if (bet.rolledBackAt === null) player.total += bet.winCents * RATE_UNITS[bet.currency];
-    // The latest rollback counts, whatever the delivery order.
-    player.changedAt = Math.max(player.changedAt, bet.settledAt, ...(bet.rolledBackAt ?? []));
+    // The earliest rollback counts, whatever the delivery order.
+    const rolledBackAt = bet.rolledBackAt === null ? 0 : Math.min(...bet.rolledBackAt);
+    player.changedAt = Math.max(player.changedAt, bet.settledAt, rolledBackAt);
     players.set(bet.playerId, player);
   }
   return players;

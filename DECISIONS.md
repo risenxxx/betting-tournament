@@ -222,18 +222,21 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   processed" would give different ranks for the same events and could not be rebuilt from `bets`.
 - **Rolled back bets:** a rolled back bet with a win above 0 counts for the time, although not for the total. So if it is settled
   after its rollback, it adds no points but can still move `last_changed_at`. This is deliberate: both arrival orders must end in
-  the same state. The time only moves forward. Lost bets never change it.
+  the same state. Lost bets never change it.
 - **Cost:** among equal totals, a cancelled bet can move the player down. [Issue #2](https://github.com/risenxxx/betting-tournament/issues/2)
   proposes to ignore rolled back bets completely.
 - **Source:** engineer.
 
-**Two rollbacks of one bet with different `rolledBackAt`** (agent proposal): the latest one counts. It is logged as `applied`,
-because it changes the stored bet; an equal or earlier one is a `duplicate`. Points are subtracted once.
+**Several rollbacks of one bet with different `rolledBackAt`** (engineer): the earliest one counts, because it is when the bet
+stopped counting. Repeating a cancellation later is a `duplicate` and cannot cost the player a rank. A rollback with an earlier
+time is `applied`, because it changes the stored bet. Points are subtracted once.
 
+- Latest wins, the rule before: also deterministic, but a repeated cancellation moved the player down although no score changed.
 - First processed wins, or dead-lettering the second one: ranks of tied players would depend on delivery order.
-- Earliest wins: also deterministic, but `last_changed_at` could move back and would need a recalculation over all bets of the
-  player.
-- Cost of the choice: a rollback that is sent again with a new timestamp moves the player down among equal totals.
+- Cost of the choice: when an earlier rollback arrives after a later one, `last_changed_at` can move back. Only then it is
+  recomputed from the player's bets, under a lock on the score row. A partial index on `bets` supports this.
+- Existing databases: stop all instances of the old version first, because they still store the latest time. Times that are
+  already stored stay; earlier ones were not kept.
 
 ### 13. How is the position calculated?
 

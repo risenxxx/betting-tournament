@@ -76,21 +76,21 @@ describe('bet events', () => {
     expect(await total()).toBe('12.7');
   });
 
-  // DECISIONS 11: a later rollback changes the bet and is applied; an earlier one is a duplicate. Both are acked.
-  it('logs a later rollback as applied and an earlier one as a duplicate', async () => {
+  // DECISIONS 11: an earlier rollback changes the bet and is applied; a later one is a duplicate. Both are acked.
+  it('logs an earlier rollback as applied and a later one as a duplicate', async () => {
     await deliver('bet.settled', settled());
     await deliver('bet.rollback', rollback());
-    expect(await deliver('bet.rollback', rollback({ rolledBackAt: at(90) }))).toMatchObject({
+    expect(await deliver('bet.rollback', rollback({ rolledBackAt: at(30) }))).toMatchObject({
       event: 'bet.rollback',
       betId: 'bet-1',
       playerId: 'alice',
       outcome: 'applied',
     });
-    expect(await deliver('bet.rollback', rollback({ rolledBackAt: at(30) }))).toMatchObject({
+    expect(await deliver('bet.rollback', rollback({ rolledBackAt: at(90) }))).toMatchObject({
       playerId: 'alice',
       outcome: 'duplicate',
     });
-    expect(await scores(db)).toEqual([{ player_id: 'alice', total_usd: '0', last_changed_at: new Date(at(90)) }]);
+    expect(await scores(db)).toEqual([{ player_id: 'alice', total_usd: '0', last_changed_at: new Date(at(30)) }]);
     await sleep(300);
     expect(await harness.deadLetterCount()).toBe(0);
   });

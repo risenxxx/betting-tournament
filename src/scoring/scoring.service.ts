@@ -104,16 +104,17 @@ export class ScoringService {
         return { outcome: 'applied', playerId: rolledBack.player_id };
       }
 
-      // Already rolled back. The latest timestamp counts, so that delivery order cannot change ranks.
+      // Already rolled back. The earliest timestamp counts: the result does not depend on delivery order,
+      // and repeating a cancellation cannot cost the player a rank.
       const moved = await trx
         .updateTable('bets')
         .set({ rolled_back_at: event.rolledBackAt })
         .where('bet_id', '=', event.betId)
-        .where('rolled_back_at', '<', sql<Date>`${event.rolledBackAt}::timestamptz`)
-        .returning('player_id')
+        .where('rolled_back_at', '>', sql<Date>`${event.rolledBackAt}::timestamptz`)
+        .returning((eb) => ['player_id', eb('win_usd', '>', '0').as('had_points')])
         .executeTakeFirst();
       if (moved) {
-        await this.addToScore(trx, event.betId);
+        if (moved.player_id !== null && moved.had_points) await this.recomputeLastChange(trx, moved.player_id);
         return { outcome: 'applied', playerId: moved.player_id };
       }
 
@@ -169,6 +170,34 @@ export class ScoringService {
       .where('bets.bet_id', '=', betId)
       .returning('player_scores.player_id')
       .executeTakeFirstOrThrow();
+  }
+
+  /**
+   * The only change that can move `last_changed_at` back, so it is recomputed from all bets that count.
+   * The row lock comes first, in a statement of its own: the next statement then sees every bet whose
+   * transaction changed this score before. Later ones wait and apply their own change. Call it for a winning
+   * bet only: its score row exists, so there is something to lock.
+   */
+  private async recomputeLastChange(trx: Trx, playerId: string): Promise<void> {
+    await trx
+      .selectFrom('player_scores')
+      .select('player_id')
+      .where('player_id', '=', playerId)
+      .forUpdate()
+      .executeTakeFirst();
+    await trx
+      .updateTable('player_scores')
+      .set((eb) => ({
+        last_changed_at: eb
+          .selectFrom('bets')
+          .select(sql<string>`MAX(GREATEST(settled_at, rolled_back_at))`.as('last_changed_at'))
+          .where('bets.player_id', '=', playerId)
+          .where(sql<boolean>`win_usd > 0`)
+          .$asScalar()
+          .$notNull(),
+      }))
+      .where('player_id', '=', playerId)
+      .execute();
   }
 
   /** Undefined when there is nothing to compare with: no row, or only a tombstone. */
