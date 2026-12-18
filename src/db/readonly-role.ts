@@ -56,6 +56,30 @@ export async function grantReadOnly(admin: Db, login: ReadOnlyLogin): Promise<vo
       await run('REVOKE %I FROM %I GRANTED BY %I CASCADE', granted, role, grantor);
     }
 
+    // Default privileges would give the login rights on objects that are created later. Entries that name it are
+    // removed, for which this connection must be able to act as the role that owns them.
+    const defaults = await sql<{ owner: string; schema: string | null; objects: string }>`
+      SELECT DISTINCT owner.rolname AS owner, n.nspname AS schema,
+             CASE d.defaclobjtype
+               WHEN 'r' THEN 'TABLES' WHEN 'S' THEN 'SEQUENCES' WHEN 'f' THEN 'ROUTINES'
+               WHEN 'T' THEN 'TYPES' WHEN 'n' THEN 'SCHEMAS' WHEN 'L' THEN 'LARGE OBJECTS'
+             END AS objects
+      FROM pg_default_acl d
+      JOIN pg_roles owner ON owner.oid = d.defaclrole
+      LEFT JOIN pg_namespace n ON n.oid = d.defaclnamespace
+      CROSS JOIN LATERAL aclexplode(d.defaclacl) AS entry
+      JOIN pg_roles grantee ON grantee.oid = entry.grantee
+      WHERE grantee.rolname = ${role}
+    `.execute(trx);
+    for (const { owner, schema: inSchema, objects } of defaults.rows) {
+      if (inSchema === null) {
+        await run(`ALTER DEFAULT PRIVILEGES FOR ROLE %I REVOKE ALL ON ${objects} FROM %I`, owner, role);
+      } else {
+        const statement = `ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I REVOKE ALL ON ${objects} FROM %I`;
+        await run(statement, owner, inSchema, role);
+      }
+    }
+
     // PostgreSQL gives everyone TEMPORARY on a database. CREATE on the schema is not given since version 15; revoking
     // it keeps that true for a database that was upgraded from an older one.
     await run('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', database);
@@ -81,7 +105,8 @@ export async function grantReadOnly(admin: Db, login: ReadOnlyLogin): Promise<vo
     if (remaining.length > 0) {
       throw new Error(
         `The login "${role}" would still not be read-only: ${remaining.join('; ')}. ` +
-          'This does not come from a privilege or a membership of the login itself, so it was not changed. ' +
+          'This does not come from a privilege, a membership or a default privilege of the login itself, so it ' +
+          'was not changed. ' +
           'Remove it and run the command again.',
       );
     }
@@ -97,6 +122,7 @@ interface WriteAccess {
   tables: string[];
   sequences: string[];
   functions: string[];
+  defaults: string[];
 }
 
 /**
@@ -107,6 +133,14 @@ interface WriteAccess {
  * `SET ROLE` reaches the rest. That covers the predefined roles such as `pg_write_all_data`. Objects of every schema
  * count, with privileges of PUBLIC and of single columns. Owning an object counts by itself, because an owner can
  * grant itself what was revoked.
+ *
+ * Tables: every privilege but SELECT counts. REFERENCES and TRIGGER change how a table behaves for its writers, and
+ * MAINTAIN refreshes a materialized view, which changes stored data. Default privileges count when they would give
+ * the login, or everyone, more than reading on objects that are created later. The right to run future functions
+ * counts only when it names the login: everyone has it for every new function anyway, and a function runs with the
+ * rights of its caller unless it is SECURITY DEFINER, which is checked once it exists.
+ *
+ * This is the state at the time of the call. An administrator can add a new way to write afterwards.
  *
  * Not visible here: other databases of the cluster, and functions of PostgreSQL itself that everyone may call, such
  * as `lo_creat`.
@@ -175,7 +209,7 @@ export async function findWriteAccess(db: Db, role?: string): Promise<string[]> 
         FROM relations
         -- CASE, because PostgreSQL may call a privilege function before it has checked the kind of the relation.
         WHERE CASE WHEN relkind IN ('r', 'p', 'v', 'm', 'f') THEN
-                has_table_privilege(login.oid, oid, 'DELETE, TRUNCATE, REFERENCES, TRIGGER')
+                has_table_privilege(login.oid, oid, 'DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN')
                 OR has_any_column_privilege(login.oid, oid, 'INSERT, UPDATE, REFERENCES')
               END
         ORDER BY 1
@@ -193,7 +227,32 @@ export async function findWriteAccess(db: Db, role?: string): Promise<string[]> 
         WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
           AND p.prosecdef AND has_function_privilege(login.oid, p.oid, 'EXECUTE')
         ORDER BY 1
-      ) AS functions
+      ) AS functions,
+      ARRAY(
+        SELECT format(
+          'future %s of %s%s would give %s %s',
+          CASE d.defaclobjtype
+            WHEN 'r' THEN 'tables' WHEN 'S' THEN 'sequences' WHEN 'f' THEN 'functions'
+            WHEN 'n' THEN 'schemas' WHEN 'L' THEN 'large objects' ELSE 'objects'
+          END,
+          owner.rolname,
+          CASE WHEN d.defaclnamespace = 0 THEN '' ELSE format(' in the schema %s', d.defaclnamespace::regnamespace) END,
+          CASE WHEN entry.grantee = 0 THEN 'everyone' ELSE 'it' END,
+          string_agg(entry.privilege_type, ', ' ORDER BY entry.privilege_type)
+        )
+        FROM pg_default_acl d
+        JOIN pg_roles owner ON owner.oid = d.defaclrole
+        CROSS JOIN LATERAL aclexplode(d.defaclacl) AS entry
+        WHERE entry.grantee IN (0, login.oid)
+          AND CASE d.defaclobjtype
+                WHEN 'T' THEN false
+                WHEN 'f' THEN entry.grantee <> 0
+                WHEN 'n' THEN entry.privilege_type <> 'USAGE'
+                ELSE entry.privilege_type <> 'SELECT'
+              END
+        GROUP BY d.oid, d.defaclobjtype, d.defaclnamespace, owner.rolname, entry.grantee
+        ORDER BY 1
+      ) AS defaults
     FROM login
   `.execute(db);
   const [access] = rows;
@@ -213,5 +272,6 @@ export async function findWriteAccess(db: Db, role?: string): Promise<string[]> 
     ...access.tables.map((table) => `it can write ${table}`),
     ...access.sequences.map((sequence) => `it can change the sequence ${sequence}`),
     ...access.functions.map((name) => `it can run ${name} with the rights of its owner`),
+    ...access.defaults,
   ];
 }

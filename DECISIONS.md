@@ -409,10 +409,15 @@ is switched off in `stryker.config.json`.
 - **Read-only by credentials, not by instructions.** The server gets a PostgreSQL login with `SELECT` on the application
   tables and nothing else, and refuses to start with a login that could write: a superuser or another special attribute, a
   membership in any role whatever its `INHERIT` and `SET` options are (`SET ROLE` reaches what is not inherited, and the
-  predefined roles such as `pg_write_all_data` are roles too), the ownership of an object, a privilege on a table, a column
-  or a sequence, also through `PUBLIC`, the right to create objects, or a `SECURITY DEFINER` function it may call. Its
+  predefined roles such as `pg_write_all_data` are roles too), the ownership of an object, any privilege but `SELECT` on a table, a column
+  or a sequence, also through `PUBLIC` (`REFERENCES` and `TRIGGER` change how a table behaves for its writers, `MAINTAIN`
+  refreshes a materialized view), the right to create objects, a `SECURITY DEFINER` function it may call, or default
+  privileges that would give it or `PUBLIC` more than reading on objects created later. Its
   RabbitMQ user has only the tag `management`, empty permissions on its virtual host and none on any other, so it reads queue
-  numbers over the management API and cannot publish, consume, acknowledge, purge or delete. Its variables have their own names (`MCP_DATABASE_URL`), so it never uses the login of the app. The same CLI creates the
+  numbers over the management API and cannot publish, consume, acknowledge, purge or delete. The grant command reads this
+  state back from the broker and fails unless it is exact. The server checks before its first queue request what the user
+  can see of itself: `/api/whoami` for the tags and `/api/vhosts`, which lists the virtual hosts where it has permissions.
+  The patterns of the permissions are readable by an administrator only, so the server cannot check them. Its variables have their own names (`MCP_DATABASE_URL`), so it never uses the login of the app. The same CLI creates the
   RabbitMQ user when it gets the management API with an administrator.
 - **Why corrective operations stay outside:** rebuilding scores or replaying dead letters through an agent would need an
   approval for every single action, by a person, bound to the exact operation, environment and parameters, short-lived and
@@ -430,8 +435,10 @@ is switched off in `stryker.config.json`.
     app does not depend on the service, so `docker compose up app` does not run it.
   - _Refusing a login that is a member of a role, instead of revoking the membership:_ the logins are dedicated to the server,
     and the command already revokes everything before it grants, so it revokes memberships, other tags and permissions on
-    other virtual hosts too. It refuses only what does not belong to the login and may be needed by others: a privilege of
-    `PUBLIC`, the ownership of an object, a `SECURITY DEFINER` function. Then it changes nothing and names the reason.
+    other virtual hosts too, and default privileges that name the login. It refuses only what does not belong to the login and may be needed by others: a privilege of
+    `PUBLIC`, also a default one, the ownership of an object, a `SECURITY DEFINER` function. Then it changes nothing and names
+    the reason. The default right of everyone to run new functions is not refused: PostgreSQL gives it without any entry, and a
+    function runs with the rights of its caller unless it is `SECURITY DEFINER`, which the check sees once it exists.
   - _Relying on role defaults such as `default_transaction_read_only`:_ a session can switch them off. Grants cannot be
     changed by the login they limit. The defaults are set too, and the server opens `READ ONLY` transactions with its own
     timeout, but only the grants count.
@@ -456,8 +463,10 @@ is switched off in `stryker.config.json`.
   - The login reads an explicit list of tables. A new table is not readable until it is added and the grant runs again.
   - The grant command revokes `TEMPORARY` on the database and `CREATE` on the schema from `PUBLIC`, which also affects other
     roles in that database that do not own it. The password is part of a `CREATE ROLE` or `ALTER ROLE` statement, so a server
-    that logs statements records it. A login that can only read can still call built-in functions that change no application data, such as `lo_creat`, and
-    the check sees only this database: `PUBLIC` can connect to other databases of the cluster unless that is revoked there.
+    that logs statements records it. A login that can only read can still call built-in functions that change no application data, such as `lo_creat`.
+  - The limit of the checks: they cover the ways to write that are known here, in the current database, at the time of the
+    grant and of each server start. An administrator can add a new one afterwards, and it is found only at the next start.
+    Other databases of the cluster are not checked: `PUBLIC` can connect to them unless that is revoked there.
   - The agent's tool list and the hook that limits its `Read` are guardrails of Claude Code. Another MCP client has neither
     and still cannot write.
 - **Source:** engineer for the goal, the four tools and the read-only rule. Agent proposal for the technical choices and for

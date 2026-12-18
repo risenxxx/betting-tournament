@@ -9,6 +9,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, vi } fro
 import { z } from 'zod';
 import { createDb } from '../src/db/database.ts';
 import { findWriteAccess, grantReadOnly } from '../src/db/readonly-role.ts';
+import { ensureMonitoringUser, managementApi } from '../src/mcp/rabbit-management.ts';
 import { fitResponse } from '../src/mcp/tools/shared.ts';
 import {
   DEAD_LETTER_EXCHANGE,
@@ -998,6 +999,81 @@ describe('a login that could reach a write path another way', () => {
       ['DROP FUNCTION mcp_side_repair'],
       false,
     ],
+    [
+      'named in the default privileges of a schema',
+      ['ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT UPDATE ON TABLES TO mcp_reader'],
+      /^future tables of postgres in the schema public would give it UPDATE$/,
+      [],
+      true,
+    ],
+    [
+      'named in the default privileges for all schemas',
+      ['ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT INSERT, DELETE ON TABLES TO mcp_reader'],
+      /^future tables of postgres would give it DELETE, INSERT$/,
+      [],
+      true,
+    ],
+    [
+      'named in the default privileges of another role',
+      [
+        'CREATE ROLE mcp_side_writer',
+        'ALTER DEFAULT PRIVILEGES FOR ROLE mcp_side_writer GRANT MAINTAIN ON TABLES TO mcp_reader',
+      ],
+      /^future tables of mcp_side_writer would give it MAINTAIN$/,
+      dropSideRoles,
+      true,
+    ],
+    [
+      'named in the default privileges for sequences',
+      ['ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT USAGE ON SEQUENCES TO mcp_reader'],
+      /^future sequences of postgres would give it USAGE$/,
+      [],
+      true,
+    ],
+    [
+      'named in the default privileges for functions',
+      ['ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT EXECUTE ON FUNCTIONS TO mcp_reader'],
+      /^future functions of postgres in the schema public would give it EXECUTE$/,
+      [],
+      true,
+    ],
+    [
+      'named in the default privileges for schemas',
+      ['ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT CREATE ON SCHEMAS TO mcp_reader'],
+      /^future schemas of postgres would give it CREATE$/,
+      [],
+      true,
+    ],
+    [
+      'reading where future tables are writable for everyone',
+      ['ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT DELETE ON TABLES TO PUBLIC'],
+      /^future tables of postgres in the schema public would give everyone DELETE$/,
+      ['ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE DELETE ON TABLES FROM PUBLIC'],
+      false,
+    ],
+    [
+      'allowed to refresh a materialized view',
+      ['CREATE MATERIALIZED VIEW mcp_side_view AS SELECT 1 AS n', 'GRANT MAINTAIN ON mcp_side_view TO mcp_reader'],
+      /^it can write public.mcp_side_view$/,
+      ['DROP MATERIALIZED VIEW mcp_side_view'],
+      true,
+    ],
+    ['allowed to maintain a table', ['GRANT MAINTAIN ON bets TO mcp_reader'], /^it can write public.bets$/, [], true],
+    [
+      'allowed to insert into a partitioned table',
+      ['CREATE TABLE mcp_side_parts (id int) PARTITION BY RANGE (id)', 'GRANT INSERT ON mcp_side_parts TO mcp_reader'],
+      /^it can write public.mcp_side_parts$/,
+      ['DROP TABLE mcp_side_parts'],
+      true,
+    ],
+    ['allowed to add a trigger', ['GRANT TRIGGER ON bets TO mcp_reader'], /^it can write public.bets$/, [], true],
+    [
+      'allowed to reference a table',
+      ['GRANT REFERENCES ON player_scores TO mcp_reader'],
+      /^it can write public.player_scores$/,
+      [],
+      true,
+    ],
   ])('is refused when it is %s', async (_, setup, refusal, undo, repairedByGrant) => {
     expect(await findWriteAccess(reader)).toEqual([]);
     try {
@@ -1015,6 +1091,135 @@ describe('a login that could reach a write path another way', () => {
       await regrant();
     }
     expect(await findWriteAccess(reader)).toEqual([]);
+  });
+});
+
+describe('default privileges', () => {
+  const reader = createDb(mcpDatabaseUrl);
+  afterAll(() => reader.destroy());
+  const regrant = () =>
+    grantReadOnly(admin, { role: 'mcp_reader', password: 'reader-secret', statementTimeoutMs: 5_000 });
+
+  it('do not let the login write a table that is created after the grant', async () => {
+    await sql`ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT INSERT ON TABLES TO mcp_reader`.execute(
+      admin,
+    );
+    try {
+      await regrant();
+      await sql`CREATE TABLE mcp_side_later (id int)`.execute(admin);
+      await reader.connection().execute(async (session) => {
+        await sql`SET default_transaction_read_only = off`.execute(session);
+        try {
+          await expect(sql`INSERT INTO mcp_side_later VALUES (1)`.execute(session)).rejects.toMatchObject({
+            code: '42501',
+          });
+        } finally {
+          await sql`RESET ALL`.execute(session);
+        }
+      });
+      expect(await findWriteAccess(reader)).toEqual([]);
+    } finally {
+      await sql`DROP TABLE IF EXISTS mcp_side_later`.execute(admin);
+      await sql`ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public REVOKE ALL ON TABLES FROM mcp_reader`.execute(
+        admin,
+      );
+      await regrant();
+    }
+  });
+
+  // PostgreSQL lets everyone run a new function anyway, and a default entry for functions repeats that.
+  it('for other roles, and the built-in right of everyone to run functions, are not a reason to refuse', async () => {
+    await sql`CREATE ROLE mcp_side_writer`.execute(admin);
+    try {
+      await sql`ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT EXECUTE ON FUNCTIONS TO mcp_side_writer`.execute(
+        admin,
+      );
+      await sql`ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT ALL ON TABLES TO mcp_side_writer`.execute(admin);
+      await sql`ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT SELECT ON TABLES TO PUBLIC`.execute(admin);
+      const { rows } = await sql`SELECT FROM pg_default_acl`.execute(admin);
+      expect(rows).toHaveLength(2);
+      expect(await findWriteAccess(reader)).toEqual([]);
+      await regrant();
+    } finally {
+      await sql`DROP OWNED BY mcp_side_writer`.execute(admin);
+      await sql`DROP ROLE mcp_side_writer`.execute(admin);
+      await sql`ALTER DEFAULT PRIVILEGES FOR ROLE postgres REVOKE SELECT ON TABLES FROM PUBLIC`.execute(admin);
+    }
+    expect(await sql`SELECT FROM pg_default_acl`.execute(admin)).toMatchObject({ rows: [] });
+  });
+});
+
+describe('the grant of the RabbitMQ user', () => {
+  const empty = { vhost: '/', configure: '^$', write: '^$', read: '^$' };
+  let state: { tags: unknown; permissions: unknown[]; topics: unknown[] };
+  let changes: string[];
+  // Accepts every change and then reports the state of the test, as a broker would whose state is not what was set.
+  const broker = createHttpServer((request, response) => {
+    const path = request.url ?? '';
+    const json = (value: unknown) =>
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+    if (request.method !== 'GET') {
+      changes.push(`${request.method} ${path}`);
+      response.writeHead(204).end();
+    } else if (path.endsWith('/topic-permissions')) json(state.topics);
+    else if (path.endsWith('/permissions')) json(state.permissions);
+    else json({ name: 'monitor', tags: state.tags });
+  });
+  let provision: () => Promise<void>;
+
+  beforeAll(async () => {
+    await new Promise((resolve) => broker.listen(0, '127.0.0.1', () => resolve(undefined)));
+    const address = broker.address();
+    if (address === null || typeof address === 'string') throw new Error('no port');
+    const origin = `127.0.0.1:${address.port}`;
+    provision = () =>
+      ensureMonitoringUser(
+        managementApi(`http://admin:a@${origin}`, '/'),
+        managementApi(`http://monitor:m@${origin}`, '/'),
+      );
+  });
+  beforeEach(() => {
+    state = { tags: ['management'], permissions: [empty], topics: [] };
+    changes = [];
+  });
+  afterAll(() => new Promise((resolve) => broker.close(resolve)));
+
+  it('succeeds when the broker reports exactly what was set, with the tags as a list or as text', async () => {
+    await provision();
+    expect(changes).toEqual(['PUT /api/users/monitor', 'PUT /api/permissions/%2F/monitor']);
+    state.tags = 'management';
+    await provision();
+  });
+
+  it.each<[string, Partial<typeof state>, string]>([
+    ['another tag', { tags: ['management', 'administrator'] }, 'it has the tags "management, administrator"'],
+    ['another tag as text', { tags: 'administrator,management' }, 'it has the tags "administrator, management"'],
+    ['no tag', { tags: [] }, 'it has the tags ""'],
+    ['a write pattern', { permissions: [{ ...empty, write: '.*' }] }, 'its permissions on "/" are "^$" ".*" "^$"'],
+    ['a read pattern', { permissions: [{ ...empty, read: 'bets' }] }, 'its permissions on "/" are "^$" "^$" "bets"'],
+    ['a configure pattern', { permissions: [{ ...empty, configure: '' }] }, 'its permissions on "/" are "" "^$" "^$"'],
+    ['no permission entry', { permissions: [] }, 'it has 0 permission entries'],
+    [
+      'an entry on another virtual host',
+      { permissions: [empty, { ...empty, vhost: 'other' }] },
+      'it has 2 permission entries',
+    ],
+    [
+      'only an entry on another virtual host',
+      { permissions: [{ ...empty, vhost: 'other' }] },
+      'its permissions on "other"',
+    ],
+    [
+      'a topic permission',
+      { topics: [{ vhost: '/', exchange: 'bets', write: '.*', read: '.*' }] },
+      'it has topic permissions on "/"',
+    ],
+    ['an answer that is not a user', { tags: 7 }, 'the broker did not describe it'],
+  ])('fails with the reason when the broker still reports %s', async (_, reported, reason) => {
+    Object.assign(state, reported);
+    await expect(provision()).rejects.toThrow(
+      `The RabbitMQ user "monitor" is not limited to reading queue numbers: ${reason}`,
+    );
   });
 });
 
@@ -1140,20 +1345,23 @@ describe('a result that cannot be made small enough', () => {
 
 describe('an answer of the management API that does not describe the queue', () => {
   let body: (queue: string) => unknown = () => ({});
+  let identity: unknown = { name: 'user', tags: ['management'] };
+  let vhosts: unknown = [{ name: '/' }];
   const broker = createHttpServer((request, response) => {
-    const queue = decodeURIComponent(request.url?.split('/').at(-1) ?? '');
-    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body(queue)));
+    const path = request.url ?? '';
+    const queue = decodeURIComponent(path.split('/').at(-1) ?? '');
+    const answer = path === '/api/whoami' ? identity : path === '/api/vhosts' ? vhosts : body(queue);
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
   });
+  let port: number;
   let fake: Server;
 
   beforeAll(async () => {
     await new Promise((resolve) => broker.listen(0, '127.0.0.1', () => resolve(undefined)));
     const address = broker.address();
     if (address === null || typeof address === 'string') throw new Error('no port');
-    fake = await startServer({
-      ...environment,
-      MCP_RABBITMQ_MANAGEMENT_URL: `http://user:pass@127.0.0.1:${address.port}`,
-    });
+    port = address.port;
+    fake = await startServer({ ...environment, MCP_RABBITMQ_MANAGEMENT_URL: `http://user:pass@127.0.0.1:${port}` });
   });
   afterAll(() => new Promise((resolve) => broker.close(resolve)));
 
@@ -1190,5 +1398,67 @@ describe('an answer of the management API that does not describe the queue', () 
         deadLetter: unknown,
       });
     }
+  });
+});
+
+describe('a RabbitMQ user that is more than a reader of queue numbers', () => {
+  let identity: unknown;
+  let vhosts: unknown;
+  let asked: string[];
+  const broker = createHttpServer((request, response) => {
+    const path = request.url ?? '';
+    asked.push(path);
+    const name = decodeURIComponent(path.split('/').at(-1) ?? '');
+    const answer = path === '/api/whoami' ? identity : path === '/api/vhosts' ? vhosts : { name, messages_ready: 4 };
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
+  });
+  let start: () => Promise<Server>;
+
+  beforeAll(async () => {
+    await new Promise((resolve) => broker.listen(0, '127.0.0.1', () => resolve(undefined)));
+    const address = broker.address();
+    if (address === null || typeof address === 'string') throw new Error('no port');
+    const url = `http://user:pass@127.0.0.1:${address.port}`;
+    start = () => startServer({ ...environment, MCP_RABBITMQ_MANAGEMENT_URL: url });
+  });
+  beforeEach(() => {
+    identity = { name: 'user', tags: ['management'] };
+    vhosts = [{ name: '/' }];
+    asked = [];
+  });
+  afterAll(() => new Promise((resolve) => broker.close(resolve)));
+
+  const refused = { status: 'unavailable', reason: 'user_not_read_only', main: null, deadLetter: null };
+
+  it.each<[string, () => void]>([
+    ['the tag administrator', () => (identity = { name: 'user', tags: ['administrator'] })],
+    ['a second tag', () => (identity = { name: 'user', tags: ['management', 'policymaker'] })],
+    ['no tag', () => (identity = { name: 'user', tags: [] })],
+    ['a second virtual host', () => (vhosts = [{ name: '/' }, { name: 'other' }])],
+    ['only another virtual host', () => (vhosts = [{ name: 'other' }])],
+  ])('is not used with %s, and no queue is asked for', async (_, arrange) => {
+    arrange();
+    const started = await start();
+    expect(await call('get_queue_health', {}, started)).toMatchObject(refused);
+    expect(asked.filter((path) => path.includes('/queues/'))).toEqual([]);
+    expect(await call('inspect_bet', { betId: 'bet-1' }, started)).toMatchObject({ state: 'not_found' });
+  });
+
+  it('is checked again until it passes, and then once', async () => {
+    identity = { name: 'user', tags: ['administrator'] };
+    const started = await start();
+    expect(await call('get_queue_health', {}, started)).toMatchObject(refused);
+    identity = { name: 'user', tags: ['management'] };
+    expect(await call('get_queue_health', {}, started)).toMatchObject({ status: 'ok', main: { ready: 4 } });
+    expect(await call('get_queue_health', {}, started)).toMatchObject({ status: 'ok' });
+    expect(asked.filter((path) => path === '/api/whoami')).toHaveLength(2);
+  });
+
+  it('is unavailable when the broker does not say who the user is', async () => {
+    identity = { error: 'bad' };
+    expect(await call('get_queue_health', {}, await start())).toMatchObject({
+      status: 'unavailable',
+      reason: 'unexpected_response',
+    });
   });
 });

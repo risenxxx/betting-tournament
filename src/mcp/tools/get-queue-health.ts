@@ -1,7 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { DEAD_LETTER_QUEUE, QUEUE } from '../../messaging/topology.ts';
-import { type ManagementApi, ManagementError, observeQueue } from '../rabbit-management.ts';
+import { ensureMonitoringOnly, type ManagementApi, ManagementError, observeQueue } from '../rabbit-management.ts';
 import { registerReadOnlyTool } from './shared.ts';
 
 const count = z.number().int().nullable();
@@ -20,7 +20,9 @@ const Queue = z.object({
 
 const Output = z.object({
   status: z.enum(['ok', 'unavailable']),
-  reason: z.enum(['not_configured', 'unreachable', 'timeout', 'unauthorized', 'unexpected_response']).nullable(),
+  reason: z
+    .enum(['not_configured', 'unreachable', 'timeout', 'unauthorized', 'unexpected_response', 'user_not_read_only'])
+    .nullable(),
   observedAt: z.string().describe('The clock of this server when it asked.'),
   main: Queue.nullable().describe('Events wait here for the app, also between retries.'),
   deadLetter: Queue.nullable().describe('Events that the app gave up on. `ready` is its depth.'),
@@ -40,6 +42,9 @@ const NOTES = {
   timeout: 'The management API of RabbitMQ did not answer in time. The state of the queues is unknown.',
   unauthorized: 'The management API of RabbitMQ refused the configured user. The state of the queues is unknown.',
   unexpected_response: 'The management API of RabbitMQ gave an answer that this server does not understand.',
+  user_not_read_only:
+    'The configured RabbitMQ user has more than the tag `management` or sees another virtual host, so the server ' +
+    'refuses to use it. The state of the queues is unknown.',
 };
 
 export function registerGetQueueHealth(server: McpServer, api: ManagementApi | undefined): void {
@@ -71,6 +76,7 @@ export function registerGetQueueHealth(server: McpServer, api: ManagementApi | u
       });
       if (!api) return unavailable('not_configured');
       try {
+        await ensureMonitoringOnly(api);
         const [main, deadLetter] = await Promise.all([observeQueue(api, QUEUE), observeQueue(api, DEAD_LETTER_QUEUE)]);
         return {
           status: 'ok' as const,
