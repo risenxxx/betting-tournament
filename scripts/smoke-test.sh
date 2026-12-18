@@ -51,3 +51,39 @@ while :; do
 done
 
 docker compose exec -T app node dist/cli/reconcile.js
+
+# The logins of the diagnostic MCP server. The app does not depend on the service that creates them, so
+# `up app` has not started it; running it again is safe.
+docker compose run --rm -T grant-readonly
+
+# The development logins of docker-compose.yml.
+mcp_login=${SMOKE_MCP_LOGIN:-tournament_mcp:tournament_mcp}
+mcp_database=postgres://$mcp_login@postgres:5432/tournament
+mcp_bets=$(docker compose exec -T postgres psql "$mcp_database" -tAc "$count_bets")
+# Two statements in one session: the first switches off the default of the login, so only the grants are left.
+mcp_write=$(docker compose exec -T postgres psql "$mcp_database" \
+  -c 'SET default_transaction_read_only = off' -c 'DELETE FROM player_scores' 2>&1) || true
+
+queue_url=http://localhost:15672/api/queues/%2F/tournament.bet-events
+mcp_request() {
+  curl --silent --max-time 5 --output /dev/null --write-out '%{http_code}' --user "$mcp_login" "$@"
+}
+queue_read=$(mcp_request "$queue_url") || true
+queue_purge=$(mcp_request --request DELETE "$queue_url/contents") || true
+
+case $mcp_write in
+  *'permission denied for table player_scores'*) ;;
+  *) mcp_write="not refused: $mcp_write" ;;
+esac
+if [ "$mcp_bets" != "$expected_bets" ] || [ "${mcp_write#not refused}" != "$mcp_write" ] ||
+  [ "$queue_read" != 200 ] || [ "$queue_purge" != 401 ]; then
+  echo "Smoke test failed: the MCP logins must read and must not write"
+  echo "Bets read with the PostgreSQL login: $mcp_bets, expected $expected_bets"
+  echo "DELETE with the PostgreSQL login: $mcp_write"
+  echo "RabbitMQ user: read HTTP $queue_read, expected 200; purge HTTP $queue_purge, expected 401"
+  exit 1
+fi
+echo "The MCP logins can read and cannot write"
+
+# Still consistent after the refused writes.
+docker compose exec -T app node dist/cli/reconcile.js

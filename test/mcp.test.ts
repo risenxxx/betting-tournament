@@ -1,0 +1,864 @@
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { sql } from 'kysely';
+import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:net';
+import { Connection } from 'rabbitmq-client';
+import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest';
+import { z } from 'zod';
+import { createDb } from '../src/db/database.ts';
+import { fitResponse } from '../src/mcp/tools/shared.ts';
+import {
+  DEAD_LETTER_EXCHANGE,
+  DEAD_LETTER_QUEUE,
+  declareTopology,
+  EXCHANGE,
+  QUEUE,
+} from '../src/messaging/topology.ts';
+import { ScoringService } from '../src/scoring/scoring.service.ts';
+import { claimDatabase } from '../src/scoring/tournament.ts';
+import { at, config, connect, rollback, settled, truncate, whileBlocked } from './support/fixtures.ts';
+
+// The real server process, driven by an MCP client over stdio. It gets the logins that `src/cli/grant-readonly.ts`
+// made in the global setup, and nothing of the app: every write below goes through the admin connection.
+const admin = connect();
+const scoring = new ScoringService(admin, config);
+
+const mcpDatabaseUrl = inject('mcpDatabaseUrl');
+const mcpManagementUrl = inject('mcpRabbitmqManagementUrl');
+const environment = {
+  PATH: process.env['PATH'] ?? '',
+  MCP_DATABASE_URL: mcpDatabaseUrl,
+  MCP_RABBITMQ_MANAGEMENT_URL: mcpManagementUrl,
+};
+
+interface Server {
+  client: Client;
+  stderr: () => string;
+}
+const servers: Server[] = [];
+
+async function startServer(env: Record<string, string> = environment): Promise<Server> {
+  const transport = new StdioClientTransport({ command: 'node', args: ['src/cli/mcp.ts'], env, stderr: 'pipe' });
+  let stderr = '';
+  transport.stderr?.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
+  const client = new Client({ name: 'test', version: '1.0.0' });
+  await client.connect(transport);
+  const server = { client, stderr: () => stderr };
+  servers.push(server);
+  return server;
+}
+
+const Json = z.record(z.string(), z.unknown());
+type Json = z.output<typeof Json>;
+
+/** A successful call. The text is the same JSON as the structured content, for clients that read only one. */
+async function call(name: string, args: Json = {}, { client } = server): Promise<Json> {
+  const result = await client.callTool({ name, arguments: args });
+  expect({ isError: result.isError ?? false, text: text(result) }).toMatchObject({ isError: false });
+  expect(JSON.parse(text(result))).toEqual(result.structuredContent);
+  return Json.parse(result.structuredContent);
+}
+
+/** A failed call: the text of its error result. */
+async function failure(name: string, args: Json = {}, { client } = server): Promise<string> {
+  const result = await client.callTool({ name, arguments: args });
+  expect(result.isError).toBe(true);
+  expect(result.structuredContent).toBeUndefined();
+  return text(result);
+}
+
+function text(result: { content?: unknown }): string {
+  const [block] = z.tuple([z.object({ type: z.literal('text'), text: z.string() })]).parse(result.content);
+  return block.text;
+}
+
+/** A local port that nothing listens on. */
+async function closedPort(): Promise<number> {
+  const listener = createServer().listen(0, '127.0.0.1');
+  await new Promise((resolve) => listener.once('listening', resolve));
+  const address = listener.address();
+  await new Promise((resolve) => listener.close(resolve));
+  if (address === null || typeof address === 'string') throw new Error('no port');
+  return address.port;
+}
+
+let server: Server;
+
+beforeAll(async () => {
+  await claimDatabase(admin, config);
+  server = await startServer();
+});
+beforeEach(() => truncate(admin));
+afterAll(async () => {
+  await Promise.all(servers.map(({ client }) => client.close()));
+  await admin.destroy();
+});
+
+describe('discovery', () => {
+  it('offers exactly four read-only tools with strict inputs and described outputs', async () => {
+    const { tools } = await server.client.listTools();
+    expect(tools.map((tool) => tool.name).toSorted()).toEqual([
+      'check_scores_consistency',
+      'explain_player_score',
+      'get_queue_health',
+      'inspect_bet',
+    ]);
+    for (const tool of tools) {
+      expect(tool.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false });
+      expect(tool.inputSchema).toMatchObject({ type: 'object', additionalProperties: false });
+      expect(tool.outputSchema).toMatchObject({ type: 'object' });
+      expect(tool.description).toMatch(/read-only/i);
+    }
+  });
+
+  it('writes nothing but the protocol to stdout and starts without the settings of the app', () => {
+    // The client above would have failed on any other line. This shows the refusal without a database URL.
+    const { status, stdout, stderr } = spawnSync('node', ['src/cli/mcp.ts'], {
+      env: { PATH: environment.PATH, DATABASE_URL: config.DATABASE_URL },
+      encoding: 'utf8',
+    });
+    expect(status).toBe(1);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('MCP_DATABASE_URL');
+  });
+});
+
+describe('inspect_bet', () => {
+  const winAmount = '20.123456789012345678';
+  const settle = () => scoring.settle(settled({ currency: 'EUR', stake: '5.50', winAmount }));
+
+  it('reports a missing bet with the tournament window and without a conclusion', async () => {
+    await settle();
+    expect(await call('inspect_bet', { betId: 'bet-2' })).toEqual({
+      betId: 'bet-2',
+      state: 'not_found',
+      playerId: null,
+      currency: null,
+      stake: null,
+      winAmount: null,
+      rateApplied: null,
+      winUsd: null,
+      settledAt: null,
+      rolledBackAt: null,
+      storedAt: null,
+      contributionUsd: '0',
+      contributionReason: null,
+      tournamentWindow: { startsAt: '2026-01-01T00:00:00.000000Z', endsAt: '2026-02-01T00:00:00.000000Z' },
+      note: expect.stringContaining('does not prove that no event arrived'),
+    });
+  });
+
+  it('reports a rollback tombstone', async () => {
+    await scoring.rollback(rollback());
+    expect(await call('inspect_bet', { betId: 'bet-1' })).toMatchObject({
+      state: 'tombstone',
+      playerId: null,
+      winAmount: null,
+      winUsd: null,
+      settledAt: null,
+      rolledBackAt: '2026-01-10T00:01:00.000000Z',
+      contributionUsd: '0',
+      contributionReason: 'tombstone',
+      note: expect.stringContaining('has not'),
+    });
+  });
+
+  it('reports a settled bet with the applied rate and exact amounts', async () => {
+    await settle();
+    expect(await call('inspect_bet', { betId: 'bet-1' })).toMatchObject({
+      state: 'settled',
+      playerId: 'alice',
+      currency: 'EUR',
+      stake: '5.5',
+      winAmount,
+      rateApplied: '1.08',
+      winUsd: '21.73333333213333333224',
+      settledAt: '2026-01-10T00:00:00.000000Z',
+      rolledBackAt: null,
+      contributionUsd: '21.73333333213333333224',
+      contributionReason: 'active_win',
+    });
+  });
+
+  it('reports a rolled back bet and says that the order of its events is unknown', async () => {
+    await settle();
+    await scoring.rollback(rollback());
+    const rolledBack = await call('inspect_bet', { betId: 'bet-1' });
+    expect(rolledBack).toMatchObject({
+      state: 'rolled_back',
+      winUsd: '21.73333333213333333224',
+      rolledBackAt: '2026-01-10T00:01:00.000000Z',
+      contributionUsd: '0',
+      contributionReason: 'rolled_back',
+      note: expect.stringContaining('does not tell whether'),
+    });
+
+    await truncate(admin);
+    await scoring.rollback(rollback());
+    await settle();
+    expect(await call('inspect_bet', { betId: 'bet-1' })).toEqual({ ...rolledBack, storedAt: expect.any(String) });
+  });
+});
+
+describe('explain_player_score', () => {
+  async function play() {
+    await scoring.settle(settled({ betId: 'usd-1', winAmount: '10.5', settledAt: at(1) }));
+    await scoring.settle(settled({ betId: 'eur-1', currency: 'EUR', winAmount: '20', settledAt: at(2) }));
+    await scoring.settle(settled({ betId: 'jpy-1', currency: 'JPY', winAmount: '100', settledAt: at(3) }));
+    await scoring.settle(settled({ betId: 'lost-1', winAmount: '0', settledAt: at(4) }));
+    await scoring.settle(settled({ betId: 'undone-1', currency: 'EUR', winAmount: '7', settledAt: at(5) }));
+    await scoring.rollback(rollback({ betId: 'undone-1' }));
+    await scoring.settle(settled({ betId: 'bob-1', playerId: 'bob', winAmount: '40' }));
+    await scoring.settle(settled({ betId: 'carol-1', playerId: 'carol', winAmount: '0.99' }));
+    await scoring.settle(settled({ betId: 'dave-1', playerId: 'dave', winAmount: '0' }));
+  }
+
+  it('explains a valid score in several currencies with exact decimals', async () => {
+    await play();
+    expect(await call('explain_player_score', { playerId: 'alice' })).toEqual({
+      playerId: 'alice',
+      projectedTotalUsd: '32.77',
+      projectedChangedAt: '2026-01-10T00:00:03.000000Z',
+      expectedTotalUsd: '32.77',
+      expectedChangedAt: '2026-01-10T00:00:03.000000Z',
+      consistent: true,
+      points: '32',
+      fractionalRemainderUsd: '0.77',
+      rank: 2,
+      rankReason: null,
+      byCurrency: [
+        { currency: 'EUR', activeWinCount: 1, winAmount: '20', winUsd: '21.6' },
+        { currency: 'JPY', activeWinCount: 1, winAmount: '100', winUsd: '0.67' },
+        { currency: 'USD', activeWinCount: 1, winAmount: '10.5', winUsd: '10.5' },
+      ],
+      activeWinCount: 3,
+      rolledBackCount: 1,
+      lostBetCount: 1,
+      activeWins: [
+        expect.objectContaining({ betId: 'jpy-1', rateApplied: '0.0067', winUsd: '0.67' }),
+        expect.objectContaining({ betId: 'eur-1', rateApplied: '1.08', winUsd: '21.6' }),
+        expect.objectContaining({ betId: 'usd-1', rateApplied: '1', winUsd: '10.5' }),
+      ],
+      rolledBack: [
+        {
+          betId: 'undone-1',
+          currency: 'EUR',
+          winAmount: '7',
+          rateApplied: '1.08',
+          winUsd: '7.56',
+          settledAt: '2026-01-10T00:00:05.000000Z',
+          rolledBackAt: '2026-01-10T00:01:00.000000Z',
+        },
+      ],
+      truncated: false,
+    });
+  });
+
+  it('gives no rank below one point or without a score, and says which', async () => {
+    await play();
+    expect(await call('explain_player_score', { playerId: 'carol' })).toMatchObject({
+      projectedTotalUsd: '0.99',
+      points: '0',
+      fractionalRemainderUsd: '0.99',
+      rank: null,
+      rankReason: 'below_one_point',
+      consistent: true,
+    });
+    for (const playerId of ['dave', 'nobody']) {
+      expect(await call('explain_player_score', { playerId })).toMatchObject({
+        projectedTotalUsd: null,
+        points: '0',
+        rank: null,
+        rankReason: 'no_score',
+        consistent: true,
+      });
+    }
+  });
+
+  it('shows a projection that the admin connection has broken', async () => {
+    await play();
+    await admin.updateTable('player_scores').set({ total_usd: '42.77' }).where('player_id', '=', 'alice').execute();
+    expect(await call('explain_player_score', { playerId: 'alice' })).toMatchObject({
+      projectedTotalUsd: '42.77',
+      expectedTotalUsd: '32.77',
+      consistent: false,
+      points: '42',
+      rank: 1,
+    });
+  });
+
+  it('limits both lists and says so', async () => {
+    await play();
+    await scoring.settle(settled({ betId: 'undone-2', settledAt: at(6) }));
+    await scoring.rollback(rollback({ betId: 'undone-2', rolledBackAt: at(90) }));
+    const explained = await call('explain_player_score', { playerId: 'alice', limit: 1 });
+    expect(explained).toMatchObject({
+      activeWinCount: 3,
+      rolledBackCount: 2,
+      activeWins: [expect.objectContaining({ betId: 'jpy-1' })],
+      rolledBack: [expect.objectContaining({ betId: 'undone-2' })],
+      truncated: true,
+    });
+    expect(await call('explain_player_score', { playerId: 'alice', limit: 3 })).toMatchObject({ truncated: false });
+  });
+
+  it('keeps a response below 64 KB', async () => {
+    // Stored data is not trusted to have the sizes that events have: 200 bets with ids of 300 characters.
+    await sql`
+      INSERT INTO bets (bet_id, player_id, currency, stake, win_amount, rate_applied, win_usd, status,
+                        settled_at, rolled_back_at, payload_hash)
+      SELECT lpad(n::text, 300, 'x'), 'big', 'EUR', 1, amount, 1.08, amount * 1.08,
+             CASE WHEN n % 2 = 0 THEN 'settled' ELSE 'rolled_back' END,
+             ${at(0)}::timestamptz, CASE WHEN n % 2 = 1 THEN ${at(60)}::timestamptz END, 'hash'
+      FROM generate_series(1, 200) AS n, LATERAL (SELECT 123456789012345678.123456789012345678 + n AS amount)
+    `.execute(admin);
+
+    const result = await server.client.callTool({
+      name: 'explain_player_score',
+      arguments: { playerId: 'big', limit: 100 },
+    });
+    const lists = z.looseObject({ activeWins: z.array(z.unknown()), rolledBack: z.array(z.unknown()) });
+    const explained = lists.parse(result.structuredContent);
+    expect(Buffer.byteLength(JSON.stringify(explained))).toBeLessThanOrEqual(64 * 1024);
+    expect(Buffer.byteLength(text(result))).toBeLessThanOrEqual(64 * 1024);
+    expect(explained).toMatchObject({ activeWinCount: 100, rolledBackCount: 100, truncated: true });
+    expect(explained.activeWins.length).toBeLessThan(100);
+    expect(explained.activeWins.length).toBeGreaterThan(50);
+    expect(Math.abs(explained.activeWins.length - explained.rolledBack.length)).toBeLessThanOrEqual(1);
+  });
+
+  it('shortens the longest list first and leaves a response that fits alone', () => {
+    const output = { truncated: false, a: ['x'.repeat(40), 'y'.repeat(40), 'z'.repeat(40)], b: ['w'.repeat(40)] };
+    expect(fitResponse(structuredClone(output), [], 1_000)).toEqual(output);
+    const fitted = fitResponse(output, [output.a, output.b], 150);
+    expect(fitted).toEqual({ truncated: true, a: ['x'.repeat(40)], b: ['w'.repeat(40)] });
+    // Nothing left to drop: the loop ends.
+    expect(fitResponse({ truncated: false, a: [] }, [[]], 1)).toEqual({ truncated: false, a: [] });
+  });
+});
+
+describe('check_scores_consistency', () => {
+  /** A wrong total, a missing row and an extra row, made with the admin connection, next to a consistent player. */
+  async function breakProjection() {
+    for (const playerId of ['wrong-total', 'missing', 'fine']) {
+      await scoring.settle(settled({ betId: playerId, playerId, currency: 'EUR', winAmount: '0.5' }));
+    }
+    await admin
+      .updateTable('player_scores')
+      .set({ total_usd: '11.5' })
+      .where('player_id', '=', 'wrong-total')
+      .execute();
+    await admin.deleteFrom('player_scores').where('player_id', '=', 'missing').execute();
+    await admin
+      .insertInto('player_scores')
+      .values({ player_id: 'extra', total_usd: '1', last_changed_at: at(7) })
+      .execute();
+  }
+
+  it('finds nothing in a consistent tournament', async () => {
+    await scoring.settle(settled());
+    expect(await call('check_scores_consistency')).toEqual({
+      scope: 'tournament',
+      mismatchCount: 0,
+      mismatches: [],
+      truncated: false,
+    });
+  });
+
+  it('reports every mismatch of the tournament with expected and actual values', async () => {
+    await breakProjection();
+    expect(await call('check_scores_consistency')).toEqual({
+      scope: 'tournament',
+      mismatchCount: 3,
+      mismatches: [
+        {
+          playerId: 'extra',
+          expectedUsd: null,
+          actualUsd: '1',
+          expectedChangedAt: null,
+          actualChangedAt: '2026-01-10T00:00:07.000000Z',
+          kind: 'unexpected_row',
+        },
+        {
+          playerId: 'missing',
+          expectedUsd: '0.54',
+          actualUsd: null,
+          expectedChangedAt: '2026-01-10T00:00:00.000000Z',
+          actualChangedAt: null,
+          kind: 'missing_row',
+        },
+        {
+          playerId: 'wrong-total',
+          expectedUsd: '0.54',
+          actualUsd: '11.5',
+          expectedChangedAt: '2026-01-10T00:00:00.000000Z',
+          actualChangedAt: '2026-01-10T00:00:00.000000Z',
+          kind: 'total_differs',
+        },
+      ],
+      truncated: false,
+    });
+  });
+
+  it('checks one player', async () => {
+    await breakProjection();
+    expect(await call('check_scores_consistency', { playerId: 'missing' })).toMatchObject({
+      scope: 'player',
+      mismatchCount: 1,
+      mismatches: [{ playerId: 'missing', kind: 'missing_row' }],
+    });
+    for (const playerId of ['fine', 'nobody']) {
+      expect(await call('check_scores_consistency', { playerId })).toEqual({
+        scope: 'player',
+        mismatchCount: 0,
+        mismatches: [],
+        truncated: false,
+      });
+    }
+  });
+
+  it('limits the list, keeps the count and says so', async () => {
+    await breakProjection();
+    const limited = await call('check_scores_consistency', { limit: 2 });
+    expect(limited).toMatchObject({ mismatchCount: 3, truncated: true });
+    expect(limited['mismatches']).toEqual([
+      expect.objectContaining({ playerId: 'extra' }),
+      expect.objectContaining({ playerId: 'missing' }),
+    ]);
+    expect(await call('check_scores_consistency', { limit: 3 })).toMatchObject({ mismatchCount: 3, truncated: false });
+  });
+});
+
+describe('invalid input', () => {
+  it.each([
+    ['inspect_bet', {}],
+    ['inspect_bet', { betId: 'not an id' }],
+    ['inspect_bet', { betId: 'x'.repeat(65) }],
+    ['inspect_bet', { betId: "x'; DROP TABLE bets; --" }],
+    ['inspect_bet', { betId: 7 }],
+    ['inspect_bet', { betId: 'bet-1', sql: 'SELECT 1' }],
+    ['explain_player_score', { playerId: 'alice', limit: 0 }],
+    ['explain_player_score', { playerId: 'alice', limit: 101 }],
+    ['explain_player_score', { playerId: 'alice', limit: 1.5 }],
+    ['explain_player_score', { limit: 5 }],
+    ['check_scores_consistency', { playerId: '' }],
+    ['check_scores_consistency', { limit: '5' }],
+    ['get_queue_health', { queue: 'another' }],
+  ])('is an error result of %s for %j, and the server keeps working', async (name, args) => {
+    expect(await failure(name, args)).toMatch(/^Input validation error/);
+    expect(await call('inspect_bet', { betId: 'bet-1' })).toMatchObject({ state: 'not_found' });
+  });
+
+  it('is an error for an unknown tool', async () => {
+    const result = await server.client.callTool({ name: 'run_sql', arguments: { sql: 'SELECT 1' } }).catch(() => null);
+    expect(result?.isError ?? true).toBe(true);
+  });
+});
+
+describe('get_queue_health', () => {
+  const rabbit = new Connection(config.RABBITMQ_URL);
+  const publisher = rabbit.createPublisher({ confirm: true });
+  afterAll(async () => {
+    await publisher.close();
+    await rabbit.close();
+  });
+  const fresh = async () => {
+    await rabbit.queueDelete(QUEUE);
+    await rabbit.queueDelete(DEAD_LETTER_QUEUE);
+  };
+
+  it('reports missing queues as unknown, not as empty', async () => {
+    await fresh();
+    const missing = {
+      exists: false,
+      consumers: null,
+      ready: null,
+      unacknowledged: null,
+      delayedRetries: null,
+      rates: null,
+    };
+    expect(await call('get_queue_health')).toMatchObject({
+      status: 'ok',
+      main: { name: QUEUE, ...missing },
+      deadLetter: { name: DEAD_LETTER_QUEUE, ...missing },
+    });
+  });
+
+  it('reports ready messages, the dead-letter queue and that history is unavailable', async () => {
+    await fresh();
+    await declareTopology(rabbit, config);
+    for (let n = 0; n < 3; n++) await publisher.send({ exchange: EXCHANGE, routingKey: 'bet.settled' }, { n });
+    await publisher.send({ exchange: DEAD_LETTER_EXCHANGE, routingKey: 'bet.settled' }, { given: 'up' });
+
+    const before = Date.now();
+    // The broker refreshes the counters of its management API with a delay.
+    const health = await vi.waitFor(
+      async () => {
+        const observed = await call('get_queue_health');
+        expect(observed).toMatchObject({ main: { ready: 3 }, deadLetter: { ready: 1 } });
+        return observed;
+      },
+      { timeout: 20_000, interval: 250 },
+    );
+    expect(health).toEqual({
+      status: 'ok',
+      reason: null,
+      observedAt: expect.any(String),
+      main: {
+        name: QUEUE,
+        exists: true,
+        consumers: 0,
+        ready: 3,
+        unacknowledged: 0,
+        delayedRetries: 0,
+        rates: { publish: expect.any(Number), deliver: null },
+      },
+      deadLetter: {
+        name: DEAD_LETTER_QUEUE,
+        exists: true,
+        consumers: 0,
+        ready: 1,
+        unacknowledged: 0,
+        delayedRetries: 0,
+        rates: { publish: expect.any(Number), deliver: null },
+      },
+      history: expect.stringMatching(/^Unavailable/),
+      note: expect.stringContaining('not 0'),
+    });
+    expect(Date.parse(z.string().parse(health['observedAt']))).toBeGreaterThanOrEqual(before);
+    await fresh();
+  });
+});
+
+describe('unavailable dependencies', () => {
+  it('fails the database tools with a fixed code and keeps the queue tool working', async () => {
+    const port = await closedPort();
+    const broken = await startServer({
+      ...environment,
+      MCP_DATABASE_URL: `postgres://mcp_reader:hunter2-secret@127.0.0.1:${port}/postgres`,
+    });
+    for (const [name, args] of [
+      ['inspect_bet', { betId: 'bet-1' }],
+      ['explain_player_score', { playerId: 'alice' }],
+      ['check_scores_consistency', {}],
+    ] as const) {
+      const error = await failure(name, args, broken);
+      expect(JSON.parse(error)).toEqual({
+        error: {
+          code: 'database_unavailable',
+          message: 'PostgreSQL cannot be reached with the configured login. Nothing was read.',
+        },
+      });
+    }
+    expect(await call('get_queue_health', {}, broken)).toMatchObject({ status: 'ok' });
+    // Nothing of the connection string reaches the client, and the password not even the log.
+    expect(broken.stderr()).toContain('database_unavailable');
+    expect(broken.stderr()).not.toContain('hunter2-secret');
+  });
+
+  it('reports the queues as unavailable and keeps the database tools working', async () => {
+    const port = await closedPort();
+    const broken = await startServer({
+      ...environment,
+      MCP_RABBITMQ_MANAGEMENT_URL: `http://mcp_monitor:hunter2-secret@127.0.0.1:${port}`,
+    });
+    const health = await call('get_queue_health', {}, broken);
+    expect(health).toMatchObject({ status: 'unavailable', reason: 'unreachable', main: null, deadLetter: null });
+    expect(JSON.stringify(health)).not.toMatch(new RegExp(`hunter2|${port}|127\\.0\\.0\\.1`));
+    expect(broken.stderr()).not.toContain('hunter2-secret');
+    expect(await call('inspect_bet', { betId: 'bet-1' }, broken)).toMatchObject({ state: 'not_found' });
+  });
+
+  it('reports the queues as unavailable for a user that the broker refuses, and without a management URL', async () => {
+    const refused = await startServer({
+      ...environment,
+      MCP_RABBITMQ_MANAGEMENT_URL: mcpManagementUrl.replace('monitor-secret', 'wrong-password'),
+    });
+    expect(await call('get_queue_health', {}, refused)).toMatchObject({
+      status: 'unavailable',
+      reason: 'unauthorized',
+    });
+
+    const { MCP_RABBITMQ_MANAGEMENT_URL: _, ...withoutBroker } = environment;
+    const unconfigured = await startServer({ ...withoutBroker, MCP_RABBITMQ_MANAGEMENT_URL: '' });
+    expect(await call('get_queue_health', {}, unconfigured)).toMatchObject({
+      status: 'unavailable',
+      reason: 'not_configured',
+    });
+    expect(await call('check_scores_consistency', {}, unconfigured)).toMatchObject({ mismatchCount: 0 });
+  });
+
+  it('fails with a fixed code when the login may not read a table', async () => {
+    await sql`REVOKE SELECT ON bets FROM mcp_reader`.execute(admin);
+    try {
+      const error = await failure('inspect_bet', { betId: 'bet-1' });
+      expect(JSON.parse(error)).toMatchObject({ error: { code: 'database_access_denied' } });
+      expect(error).not.toMatch(/bets|permission denied/);
+    } finally {
+      await sql`GRANT SELECT ON bets TO mcp_reader`.execute(admin);
+    }
+    expect(await call('inspect_bet', { betId: 'bet-1' })).toMatchObject({ state: 'not_found' });
+  });
+
+  it('cancels a query that waits longer than its own limit, whatever the default of the login is', async () => {
+    const impatient = await startServer({ ...environment, MCP_STATEMENT_TIMEOUT_MS: '300' });
+    await whileBlocked(
+      admin,
+      (blocker) => sql`LOCK TABLE bets IN ACCESS EXCLUSIVE MODE`.execute(blocker),
+      async () => {
+        const error = await failure('inspect_bet', { betId: 'bet-1' }, impatient);
+        expect(JSON.parse(error)).toMatchObject({ error: { code: 'query_timeout' } });
+      },
+    );
+    expect(await call('inspect_bet', { betId: 'bet-1' }, impatient)).toMatchObject({ state: 'not_found' });
+  });
+});
+
+describe('the configured credentials cannot write', () => {
+  describe('PostgreSQL', () => {
+    const reader = createDb(mcpDatabaseUrl);
+    afterAll(() => reader.destroy());
+    const denied = { code: '42501' };
+
+    it('reads the application tables and nothing else', async () => {
+      await scoring.settle(settled());
+      for (const table of ['bets', 'player_scores', 'tournament', 'tournament_rates']) {
+        const { rows } = await sql`SELECT * FROM ${sql.table(table)}`.execute(reader);
+        expect(rows.length).toBeGreaterThan(0);
+      }
+      await expect(sql`SELECT * FROM kysely_migration`.execute(reader)).rejects.toMatchObject(denied);
+    });
+
+    it('is read-only by default', async () => {
+      await expect(sql`DELETE FROM bets`.execute(reader)).rejects.toMatchObject({ code: '25006' });
+      const { rows } = await sql<{ statement_timeout: string }>`SHOW statement_timeout`.execute(reader);
+      expect(rows).toEqual([{ statement_timeout: '5s' }]);
+    });
+
+    it.each([
+      `INSERT INTO bets (bet_id, status, rolled_back_at) VALUES ('forged', 'rolled_back', now())`,
+      `UPDATE player_scores SET total_usd = total_usd + 1000000`,
+      `UPDATE bets SET win_usd = 0`,
+      `DELETE FROM bets`,
+      `DELETE FROM player_scores`,
+      `TRUNCATE bets`,
+      `TRUNCATE player_scores`,
+      `UPDATE tournament SET ends_at = ends_at + interval '1 year'`,
+      `INSERT INTO tournament_rates (currency, usd_rate) VALUES ('XXX', 1000)`,
+      `CREATE TABLE notes (id int)`,
+      `CREATE TEMPORARY TABLE notes (id int)`,
+      `CREATE SCHEMA mine`,
+      `DROP TABLE bets`,
+      `ALTER TABLE bets DISABLE TRIGGER ALL`,
+      `SELECT * FROM bets FOR UPDATE`,
+      `ALTER ROLE mcp_reader SUPERUSER`,
+      `CREATE ROLE helper`,
+      `SET ROLE postgres`,
+    ])('is refused by the grants, even after it switches its own defaults off: %s', async (statement) => {
+      await scoring.settle(settled());
+      const before = await sql`SELECT * FROM bets, player_scores`.execute(admin);
+
+      await reader.connection().execute(async (session) => {
+        await sql`SET default_transaction_read_only = off`.execute(session);
+        await sql`SET statement_timeout = 0`.execute(session);
+        try {
+          await expect(sql.raw(statement).execute(session)).rejects.toMatchObject(denied);
+        } finally {
+          await sql`RESET ALL`.execute(session);
+        }
+      });
+      expect(await sql`SELECT * FROM bets, player_scores`.execute(admin)).toEqual(before);
+    });
+  });
+
+  describe('RabbitMQ', () => {
+    const adminRabbit = new Connection(config.RABBITMQ_URL);
+    const publisher = adminRabbit.createPublisher({ confirm: true });
+    const monitor = new URL(mcpManagementUrl);
+    const api = (path: string, method = 'GET', body?: unknown) =>
+      fetch(`${monitor.origin}/api/${path}`, {
+        method,
+        headers: {
+          authorization: `Basic ${Buffer.from(`${monitor.username}:${monitor.password}`).toString('base64')}`,
+          'content-type': 'application/json',
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    const queue = encodeURIComponent(QUEUE);
+    const depth = async () => (await adminRabbit.queueDeclare({ queue: QUEUE, passive: true })).messageCount;
+
+    beforeAll(async () => {
+      await adminRabbit.queueDelete(QUEUE);
+      await adminRabbit.queueDelete(DEAD_LETTER_QUEUE);
+      await declareTopology(adminRabbit, config);
+      await publisher.send({ exchange: EXCHANGE, routingKey: 'bet.settled' }, { kept: true });
+    });
+    afterAll(async () => {
+      await adminRabbit.queueDelete(QUEUE);
+      await adminRabbit.queueDelete(DEAD_LETTER_QUEUE);
+      await publisher.close();
+      await adminRabbit.close();
+    });
+
+    it('reads the counters of a queue over HTTP', async () => {
+      expect((await api(`queues/%2F/${queue}`)).status).toBe(200);
+    });
+
+    it.each([
+      [
+        'publish',
+        `exchanges/%2F/${EXCHANGE}/publish`,
+        'POST',
+        { properties: {}, routing_key: 'bet.settled', payload: '{}', payload_encoding: 'string' },
+      ],
+      [
+        'publish to the default exchange',
+        `exchanges/%2F/amq.default/publish`,
+        'POST',
+        { properties: {}, routing_key: QUEUE, payload: '{}', payload_encoding: 'string' },
+      ],
+      ['get', `queues/%2F/${queue}/get`, 'POST', { count: 1, ackmode: 'ack_requeue_false', encoding: 'auto' }],
+      ['purge', `queues/%2F/${queue}/contents`, 'DELETE', undefined],
+      ['delete the queue', `queues/%2F/${queue}`, 'DELETE', undefined],
+      ['declare a queue', `queues/%2F/mine`, 'PUT', { durable: true }],
+      ['bind', `bindings/%2F/e/${EXCHANGE}/q/${queue}`, 'POST', { routing_key: 'anything' }],
+      ['delete the exchange', `exchanges/%2F/${EXCHANGE}`, 'DELETE', undefined],
+      ['create a user', `users/helper`, 'PUT', { password: 'x', tags: 'administrator' }],
+      [
+        'change its own permissions',
+        `permissions/%2F/${monitor.username}`,
+        'PUT',
+        { configure: '.*', write: '.*', read: '.*' },
+      ],
+      ['read the definitions with the password hashes', `definitions`, 'GET', undefined],
+    ])('cannot %s over HTTP', async (_, path, method, body) => {
+      const response = await api(path, method, body);
+      // A refused publish is answered with 400 and the AMQP error in the body.
+      const refused = response.status === 400 ? /ACCESS_REFUSED/.test(await response.text()) : true;
+      expect([400, 401, 403]).toContain(response.status);
+      expect(refused).toBe(true);
+      expect(await depth()).toBe(1);
+    });
+
+    it.each<[string, (rabbit: Connection) => Promise<unknown>]>([
+      [
+        'publish',
+        async (rabbit) => {
+          const direct = rabbit.createPublisher({ confirm: true });
+          try {
+            await direct.send({ exchange: EXCHANGE, routingKey: 'bet.settled' }, {});
+          } finally {
+            await direct.close().catch(() => {});
+          }
+        },
+      ],
+      ['get', (rabbit) => rabbit.basicGet({ queue: QUEUE, noAck: true })],
+      [
+        'consume',
+        async (rabbit) => {
+          const consumer = rabbit.createConsumer({ queue: QUEUE, noAck: true }, () => {});
+          try {
+            await new Promise((_, reject) => consumer.once('error', reject));
+          } finally {
+            await consumer.close().catch(() => {});
+          }
+        },
+      ],
+      ['purge', (rabbit) => rabbit.queuePurge({ queue: QUEUE })],
+      ['delete the queue', (rabbit) => rabbit.queueDelete({ queue: QUEUE })],
+      ['declare a queue', (rabbit) => rabbit.queueDeclare({ queue: 'mine' })],
+      ['bind', (rabbit) => rabbit.queueBind({ exchange: EXCHANGE, queue: QUEUE, routingKey: 'anything' })],
+      ['delete the exchange', (rabbit) => rabbit.exchangeDelete({ exchange: EXCHANGE })],
+    ])('cannot %s over AMQP', async (_, attempt) => {
+      const url = new URL(config.RABBITMQ_URL);
+      url.username = monitor.username;
+      url.password = monitor.password;
+      const rabbit = new Connection({ url: url.href, retryLow: 100, acquireTimeout: 5_000 });
+      rabbit.on('error', () => {});
+      try {
+        await expect(attempt(rabbit)).rejects.toMatchObject({ code: 'ACCESS_REFUSED' });
+      } finally {
+        await rabbit.close();
+      }
+      expect(await depth()).toBe(1);
+    });
+  });
+});
+
+describe('start', () => {
+  const start = (MCP_DATABASE_URL: string) =>
+    spawnSync('node', ['src/cli/mcp.ts'], { env: { ...environment, MCP_DATABASE_URL }, encoding: 'utf8', input: '' });
+
+  it('is refused with a superuser, such as the login of the app', () => {
+    const { status, stdout, stderr } = start(config.DATABASE_URL);
+    expect(status).toBe(1);
+    expect(stdout).toBe('');
+    expect(stderr).toContain('The login of MCP_DATABASE_URL is not read-only: it is a superuser');
+    expect(stderr).toContain('pnpm grant-readonly');
+    expect(stderr).not.toContain(new URL(config.DATABASE_URL).password);
+  });
+
+  it('is refused with a login that can change one application table', async () => {
+    await sql`DROP ROLE IF EXISTS mcp_writer`.execute(admin);
+    await sql`CREATE ROLE mcp_writer LOGIN PASSWORD 'writer-secret'`.execute(admin);
+    await sql`GRANT SELECT ON bets, player_scores, tournament, tournament_rates TO mcp_writer`.execute(admin);
+    try {
+      for (const privilege of ['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) {
+        await sql`GRANT ${sql.raw(privilege)} ON player_scores TO mcp_writer`.execute(admin);
+        const { status, stderr } = start(
+          mcpDatabaseUrl.replace('mcp_reader:reader-secret', 'mcp_writer:writer-secret'),
+        );
+        expect(stderr).toContain('is not read-only: it can write public.player_scores.');
+        expect(stderr).not.toContain('writer-secret');
+        expect(status).toBe(1);
+        await sql`REVOKE ALL ON player_scores FROM mcp_writer`.execute(admin);
+      }
+    } finally {
+      await sql`DROP OWNED BY mcp_writer`.execute(admin);
+      await sql`DROP ROLE mcp_writer`.execute(admin);
+    }
+  });
+
+  it('makes the same read-only login when the grant runs again, and takes wider grants away', async () => {
+    await sql`GRANT INSERT, UPDATE, DELETE, TRUNCATE ON bets TO mcp_reader`.execute(admin);
+    await sql`GRANT SELECT ON kysely_migration TO mcp_reader`.execute(admin);
+    await sql`ALTER ROLE mcp_reader CREATEDB CREATEROLE`.execute(admin);
+    const grant = spawnSync('node', ['src/cli/grant-readonly.ts'], {
+      env: {
+        PATH: environment.PATH,
+        DATABASE_URL: config.DATABASE_URL,
+        MCP_DATABASE_URL: mcpDatabaseUrl,
+        RABBITMQ_MANAGEMENT_URL: inject('rabbitmqManagementUrl'),
+        MCP_RABBITMQ_MANAGEMENT_URL: mcpManagementUrl,
+      },
+      encoding: 'utf8',
+    });
+    expect(grant.stderr).toBe('');
+    expect(grant.status).toBe(0);
+    expect(grant.stdout).not.toMatch(/reader-secret|monitor-secret/);
+
+    const { rows } = await sql<{ privileges: string; attributes: string }>`
+      SELECT (SELECT string_agg(table_name || ':' || privilege_type, ' ' ORDER BY table_name, privilege_type)
+              FROM information_schema.role_table_grants WHERE grantee = 'mcp_reader') AS privileges,
+             (SELECT concat_ws(' ', rolcanlogin, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls)
+              FROM pg_roles WHERE rolname = 'mcp_reader') AS attributes
+    `.execute(admin);
+    expect(rows).toEqual([
+      {
+        privileges: 'bets:SELECT player_scores:SELECT tournament:SELECT tournament_rates:SELECT',
+        attributes: 't f f f f f',
+      },
+    ]);
+    expect(await call('inspect_bet', { betId: 'bet-1' }, await startServer())).toMatchObject({ state: 'not_found' });
+  });
+
+  it('refuses to turn the admin login into the read-only one', () => {
+    const grant = spawnSync('node', ['src/cli/grant-readonly.ts'], {
+      env: { PATH: environment.PATH, DATABASE_URL: config.DATABASE_URL, MCP_DATABASE_URL: config.DATABASE_URL },
+      encoding: 'utf8',
+    });
+    expect(grant.status).toBe(1);
+    expect(grant.stderr).toContain('must differ from the login that grants it');
+  });
+});

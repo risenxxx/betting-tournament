@@ -1,0 +1,116 @@
+import type { McpServer } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+import { PlayerId } from '../../events.ts';
+import { OverPrivilegedError } from '../database.ts';
+
+/** The ids of bets and players follow the same rule in events. */
+export const Id = PlayerId;
+
+export const DEFAULT_LIMIT = 50;
+export const MAX_LIMIT = 100;
+export const Limit = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_LIMIT)
+  .default(DEFAULT_LIMIT)
+  .describe(`The largest number of rows in each list: 1-${MAX_LIMIT}, ${DEFAULT_LIMIT} by default.`);
+
+/** Of the JSON of one result. */
+export const MAX_RESPONSE_BYTES = 64 * 1024;
+
+export type ErrorCode =
+  | 'database_unavailable'
+  | 'database_login_not_read_only'
+  | 'database_access_denied'
+  | 'query_timeout'
+  | 'internal_error';
+
+const MESSAGES: Record<ErrorCode, string> = {
+  database_unavailable: 'PostgreSQL cannot be reached with the configured login. Nothing was read.',
+  database_login_not_read_only: 'The configured PostgreSQL login can write, so the server refuses to use it.',
+  database_access_denied: 'The configured PostgreSQL login may not read the tournament tables.',
+  query_timeout: 'The query took longer than the configured limit and was cancelled.',
+  internal_error: 'The tool failed. The server log on stderr has the details.',
+};
+
+/** PostgreSQL error classes: 08 connection, 28 authorisation, 3D unknown database, 53 resources, 57P shutdown. */
+const UNAVAILABLE = /^(08|28|3D|53|57P)/;
+const NETWORK = /^(ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|EPIPE|EAI_AGAIN)$/;
+
+function errorCode(error: unknown): ErrorCode {
+  if (error instanceof OverPrivilegedError) return 'database_login_not_read_only';
+  if (error instanceof AggregateError) return errorCode(error.errors[0]);
+  if (!(error instanceof Error)) return 'internal_error';
+  const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
+  if (code === '57014' || code === '55P03') return 'query_timeout';
+  if (code === '42501') return 'database_access_denied';
+  if (UNAVAILABLE.test(code) || NETWORK.test(code)) return 'database_unavailable';
+  // `pg` reports these two without a code.
+  if (/timeout exceeded when trying to connect|Connection terminated/.test(error.message)) {
+    return 'database_unavailable';
+  }
+  return 'internal_error';
+}
+
+/**
+ * The client gets a fixed code and a fixed message. The SDK would send the message of a thrown error as it is, and
+ * that can contain SQL or a host name.
+ */
+function failure(tool: string, error: unknown) {
+  const code = errorCode(error);
+  console.error(`[${tool}] ${code}:`, error);
+  const text = JSON.stringify({ error: { code, message: MESSAGES[code] } });
+  return { isError: true as const, content: [{ type: 'text' as const, text }] };
+}
+
+function byteLength(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+/**
+ * Shortens the lists from their ends, the longest one first, until the JSON fits, and sets `truncated` if it did.
+ * The counts next to the lists stay exact.
+ */
+export function fitResponse<T extends { truncated: boolean }>(
+  output: T,
+  lists: unknown[][],
+  maxBytes = MAX_RESPONSE_BYTES,
+): T {
+  while (byteLength(output) > maxBytes) {
+    const longest = lists.reduce((a, b) => (b.length > a.length ? b : a));
+    if (longest.length === 0) break;
+    longest.pop();
+    output.truncated = true;
+  }
+  return output;
+}
+
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+
+/** Registers a read-only tool whose handler cannot throw to the client. */
+export function registerReadOnlyTool<Input, Output extends Record<string, unknown>>(
+  server: McpServer,
+  name: string,
+  tool: { title: string; description: string; input: z.ZodType<Input>; output: z.ZodType<Output> },
+  run: (input: Input) => Promise<Output>,
+): void {
+  server.registerTool<z.ZodType<Output>, z.ZodType<Input>>(
+    name,
+    {
+      title: tool.title,
+      description: tool.description,
+      inputSchema: tool.input,
+      outputSchema: tool.output,
+      annotations: READ_ONLY,
+    },
+    async (input: Input) => {
+      try {
+        const output = await run(input);
+        return { content: [{ type: 'text' as const, text: JSON.stringify(output) }], structuredContent: output };
+      } catch (error) {
+        return failure(name, error);
+      }
+    },
+  );
+}

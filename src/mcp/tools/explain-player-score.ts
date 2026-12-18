@@ -1,0 +1,86 @@
+import type { McpServer } from '@modelcontextprotocol/server';
+import { z } from 'zod';
+import { standing } from '../../leaderboard/standing.ts';
+import { explainPlayerScore } from '../../scoring/diagnostics.ts';
+import type { ReadOnlyDatabase } from '../database.ts';
+import { fitResponse, Id, Limit, registerReadOnlyTool } from './shared.ts';
+
+const Input = z.strictObject({ playerId: Id.describe('The `playerId` of the events.'), limit: Limit });
+
+const Bet = z.object({
+  betId: z.string(),
+  currency: z.string(),
+  winAmount: z.string(),
+  rateApplied: z.string(),
+  winUsd: z.string(),
+  settledAt: z.string(),
+});
+
+const Output = z.object({
+  playerId: z.string(),
+  projectedTotalUsd: z.string().nullable().describe('`player_scores.total_usd`, which the leaderboard reads.'),
+  projectedChangedAt: z.string().nullable(),
+  expectedTotalUsd: z.string().nullable().describe('Sum of `winUsd` of the active winning bets in `bets`.'),
+  expectedChangedAt: z.string().nullable().describe('The latest `settledAt` of the active winning bets.'),
+  consistent: z.boolean().describe('Totals and change times agree, or both sides have nothing.'),
+  points: z.string().describe('FLOOR of the projected total: what the leaderboard shows. "0" without a row.'),
+  fractionalRemainderUsd: z.string().describe('What the projected total has above its points. It is kept.'),
+  rank: z.number().int().nullable(),
+  rankReason: z
+    .enum(['below_one_point', 'no_score'])
+    .nullable()
+    .describe('Why `rank` is null: players are ranked from 1 full point; `no_score` means no row at all.'),
+  byCurrency: z.array(
+    z.object({
+      currency: z.string(),
+      activeWinCount: z.number().int(),
+      winAmount: z.string().describe('Sum in the currency.'),
+      winUsd: z.string().describe('Sum in USD.'),
+    }),
+  ),
+  activeWinCount: z.number().int(),
+  rolledBackCount: z.number().int(),
+  lostBetCount: z.number().int(),
+  activeWins: z.array(Bet).describe('Settled, not rolled back, win above 0. The latest first.'),
+  rolledBack: z.array(Bet.extend({ rolledBackAt: z.string() })).describe('The latest rollback first.'),
+  truncated: z.boolean().describe('True if a list has fewer rows than its count.'),
+});
+
+export function registerExplainPlayerScore(server: McpServer, database: ReadOnlyDatabase): void {
+  registerReadOnlyTool(
+    server,
+    'explain_player_score',
+    {
+      title: 'Explain the score of a player',
+      description:
+        'Shows how the current score of one player follows from the stored bets, in one database snapshot. The ' +
+        'score is the exact sum of the USD wins of the active winning bets: settled, not rolled back, win above ' +
+        '0. `points` is that sum rounded down, and the fraction is kept for later bets. `rank` is the position on ' +
+        'the leaderboard, by the same query; players are ranked from 1 full point, so `rank` can be null. ' +
+        '`consistent` compares the projection with the bets by the rule of the reconciliation. Lost bets are only ' +
+        'counted, and a rollback whose bet has not arrived has no player and appears nowhere here. Bets outside ' +
+        'the tournament window are not stored. Amounts are exact decimal strings; times are UTC with ' +
+        'microseconds. Read-only.',
+      input: Input,
+      output: Output,
+    },
+    async ({ playerId, limit }) => {
+      const { explanation, position } = await database.read(async (snapshot) => ({
+        explanation: await explainPlayerScore(snapshot, playerId, limit),
+        position: await standing(snapshot, playerId),
+      }));
+      const unrankedBecause =
+        explanation.projectedTotalUsd === null ? ('no_score' as const) : ('below_one_point' as const);
+      const output = {
+        playerId,
+        ...explanation,
+        rank: position?.rank ?? null,
+        rankReason: position ? null : unrankedBecause,
+        truncated:
+          explanation.activeWins.length < explanation.activeWinCount ||
+          explanation.rolledBack.length < explanation.rolledBackCount,
+      };
+      return fitResponse(output, [output.activeWins, output.rolledBack]);
+    },
+  );
+}

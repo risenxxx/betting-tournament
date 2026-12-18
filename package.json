@@ -9,6 +9,8 @@
     "migrate": "node --env-file-if-exists=.env src/cli/migrate.ts",
     "produce": "node --env-file-if-exists=.env src/cli/produce.ts",
     "reconcile": "node --env-file-if-exists=.env src/cli/reconcile.ts",
+    "grant-readonly": "node --env-file-if-exists=.env --env-file-if-exists=.env.mcp src/cli/grant-readonly.ts",
+    "mcp": "node --env-file-if-exists=.env.mcp src/cli/mcp.ts",
     "lint": "oxlint --deny-warnings && prettier --check .",
     "format": "prettier --write .",
     "typecheck": "tsc --noEmit",
@@ -19,6 +21,7 @@
     "check": "pnpm lint && pnpm typecheck && pnpm test"
   },
   "dependencies": {
+    "@modelcontextprotocol/server": "2.5.0",
     "@nestjs/common": "12.7.0",
     "@nestjs/core": "12.7.0",
     "@nestjs/platform-fastify": "12.7.0",
@@ -33,6 +36,7 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.5.0",
     "@stryker-mutator/core": "10.1.1",
     "@stryker-mutator/vitest-runner": "10.1.1",
     "@swc/cli": "0.8.2",

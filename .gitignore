@@ -3,5 +3,6 @@ dist/
 reports/
 .stryker-tmp/
 .env
+.env.mcp
 .DS_Store
 .claude/settings.local.json

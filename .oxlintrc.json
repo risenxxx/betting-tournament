@@ -21,7 +21,7 @@
     },
     {
       // Scoring, rollback and currency: money math belongs in SQL.
-      "files": ["src/scoring/**", "src/events.ts", "src/leaderboard/**", "src/db/**"],
+      "files": ["src/scoring/**", "src/events.ts", "src/leaderboard/**", "src/db/**", "src/mcp/**"],
       "rules": {
         "no-restricted-globals": [
           "error",
