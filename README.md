@@ -53,6 +53,11 @@ Exchange `bets` (topic). The routing key is the event type.
 **Amounts are decimal strings.** A JSON number such as `"winAmount": 20.5` is dead-lettered, because it may have lost precision
 before it got here.
 
+**Times are ISO 8601 with `Z` or an offset, with at most millisecond precision.** `2026-12-05T12:00:00.250+02:00` and
+`2026-12-05T10:00:00.250Z` are the same instant. A time with more precise digits, such as `10:00:00.000100Z`, is dead-lettered and
+never cut to milliseconds. Further digits that are all 0 lose nothing, so `.250000Z` is accepted as `.250Z`. The same holds for
+`TOURNAMENT_START` and `TOURNAMENT_END`: the app does not start with a more precise date.
+
 Every processed event produces one JSON log line with `event`, `betId`, `playerId` and `outcome`:
 
 | Outcome         | Meaning                                                                           | Message     |
@@ -108,6 +113,8 @@ The assignment leaves these open. Reasons and alternatives are in [DECISIONS.md]
 - A rolled back bet counts as if it had never been placed, for points and for ties. `rolledBackAt` is stored for audit only; of
   several rollbacks of one bet, the earliest is kept.
 - A bet belongs to the tournament by its `settledAt`, however late it arrives.
+- Event times have millisecond precision. A more precise time is rejected, because cutting it could change a tie or hide a
+  different payload.
 - Players are ranked from 1 full point. Smaller wins still add up.
 - A rollback counts even after the end of the tournament. Results are never frozen.
 

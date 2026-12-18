@@ -13,6 +13,7 @@ interface LogLine {
   playerId: string | null;
   outcome: string;
   time: number;
+  reason?: string;
   err?: { code?: string; message?: string };
 }
 
