@@ -286,6 +286,9 @@ delivery order. Times that were stored before this rule stay, because earlier on
   sorted set scores are floats.
 - **Revisit when:** position queries take more than about 50 ms at p95, or reads compete with scoring writes. Redis would then be
   a read cache, never the source of truth.
+- **State:** under the load of [BENCHMARKS.md](BENCHMARKS.md), reads competed with
+  scoring from 300,000 players on, and the p95 of position queries was probably above the limit. Issue #13 made the query faster,
+  but did not change how its cost grows. Whether reads still hold up scoring after it was not measured. What to do next is an open question below.
 - **Source:** engineer.
 
 ### 15. Can `X-Player-Id` be trusted?
@@ -323,16 +326,17 @@ metrics, health endpoints and leaderboard pagination.
 The assignment does not answer these. Each has the simplest safe choice and its alternatives. Changing one is a decision for a
 person.
 
-| Question                                              | Current choice                                                  | Alternatives                                                               |
-| ----------------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| Are amounts strings or JSON numbers?                  | Strings only; numbers are dead-lettered                         | Accept numbers and take the risk of lost precision                         |
-| Does a rollback count after the tournament has ended? | Yes, always                                                     | Freeze results at the end, or after a grace period, before prizes are paid |
-| Can a rolled back bet be settled again?               | No: the same payload is a duplicate, a different one a conflict | A version number in the events                                             |
-| Can the dates change during a tournament?             | No                                                              | Allow a later end, if ignored bets can be sent again                       |
-| What do ids look like?                                | 1–64 characters of `A-Z a-z 0-9 . _ : -`                        | UUID only                                                                  |
-| Which rate applies: at settlement or at processing?   | One fixed rate per currency for the whole tournament            | A rate history looked up by `settledAt`                                    |
-| How are dead letters replayed?                        | By hand. They keep their routing key and reprocessing is safe   | A replay command, alerting on the queue length                             |
-| More than one tournament?                             | One per deployment                                              | A `tournaments` table and a `tournament_id` in the projection key          |
+| Question                                              | Current choice                                                  | Alternatives                                                                   |
+| ----------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| Are amounts strings or JSON numbers?                  | Strings only; numbers are dead-lettered                         | Accept numbers and take the risk of lost precision                             |
+| Does a rollback count after the tournament has ended? | Yes, always                                                     | Freeze results at the end, or after a grace period, before prizes are paid     |
+| Can a rolled back bet be settled again?               | No: the same payload is a duplicate, a different one a conflict | A version number in the events                                                 |
+| Can the dates change during a tournament?             | No                                                              | Allow a later end, if ignored bets can be sent again                           |
+| What do ids look like?                                | 1–64 characters of `A-Z a-z 0-9 . _ : -`                        | UUID only                                                                      |
+| Which rate applies: at settlement or at processing?   | One fixed rate per currency for the whole tournament            | A rate history looked up by `settledAt`                                        |
+| How are dead letters replayed?                        | By hand. They keep their routing key and reprocessing is safe   | A replay command, alerting on the queue length                                 |
+| More than one tournament?                             | One per deployment                                              | A `tournaments` table and a `tournament_id` in the projection key              |
+| How to serve positions to many more players?          | Count the players ahead, see entries 13 and 14                  | Redis as a read cache, counters per range of totals, a limit on parallel reads |
 
 ## Development workflow
 
@@ -378,6 +382,21 @@ is switched off in `stryker.config.json`.
 - **The engineer** decides about requirements, business rules, contracts and the merge itself. An agent that finds an undefined
   rule keeps the documented behaviour and asks.
 
+### 28. Why issues and separate pull requests with one engineer?
+
+- **Decision:** after the initial implementation, every follow-up got an issue and a pull request of its own. An issue states the
+  problem, the evidence and the acceptance criteria before the work starts. The pull request holds the results, the discussion and
+  the checks. An issue for an optimization needs a measurement first.
+- **Why:** an agent starts with little context, so the goal must be written down where the engineer can correct it. Small pull
+  requests can be reviewed and rejected one by one. Independent tasks could also run in parallel, each in its own Git worktree.
+- **Merges:** the engineer decides about every merge. For the follow-up pull requests the engineer gave the permission in the
+  chat with the agent, naming them, and the agent then ran the merge command. AGENTS.md forbids this to an agent and names no
+  exception, on purpose: only the engineer can make one, for a named pull request. GitHub shows the account of the engineer in
+  both cases, because the agent uses it.
+- **Exceptions:** two changes of the documents have no issue, pull requests #10 and #15. The commit of #10 was pushed to `main`
+  directly, as the engineer allowed, and GitHub then marked the pull request as merged.
+- **Source:** engineer.
+
 ### How the workflow developed
 
 The engineer's brief fixed the data model, the main rules above and the guardrails. The code, tests and documents were written
@@ -398,6 +417,12 @@ checked against the code one by one: most were accepted, and one was rejected, b
 order. The engineer's own review then changed two rules, the fixed exchange rates (entry 4) and the earliest rollback (entry 11),
 and added the time limits (entry 27). Where a comment left a business question open, the agent presented the options and the
 engineer chose.
+
+The work after that went through issues (entry 28). Two of them were about the tests themselves: the audit in
+[#6](https://github.com/risenxxx/betting-tournament/issues/6) and the property test in [#5](https://github.com/risenxxx/betting-tournament/issues/5). New checks were tried against
+deliberate defects, to see that they fail. The load test of [#3](https://github.com/risenxxx/betting-tournament/issues/3) led to the only optimization,
+[#13](https://github.com/risenxxx/betting-tournament/issues/13). The engineer asked for a direct comparison of the versions before it was merged. The README follows
+this example step by step.
 
 The agent ran on the engineer's machine and was started by hand after each round of comments. That was the simplest setup for a
 project of this size. The loop itself, from review comment to failing test, fix, independent review, CI and reply in the thread,

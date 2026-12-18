@@ -182,8 +182,23 @@ deterministic checks in CI are the gate; a finding of an AI review is a claim un
 - `/verify-change` runs an independent correctness review and independent, requirements-derived tests before the project checks.
 - `/implement-issue <number>` takes a GitHub issue to a pull request and stops before the merge.
 
+Follow-up work goes through an issue and a pull request, except for two changes of the documents (DECISIONS.md, entry 28). One example, from a measurement to an optimization:
+
+1. **Question.** Issue [#3](https://github.com/risenxxx/betting-tournament/issues/3) asked how the service behaves when reads and events compete.
+2. **Measurement.** Pull request [#9](https://github.com/risenxxx/betting-tournament/pull/9) added the load test. The engineer's review found that it could report a
+   run as good although the [answers were wrong](https://github.com/risenxxx/betting-tournament/pull/9#discussion_r4966515213). That was fixed before the merge.
+3. **Evidence.** The load test showed one dominant cost, the query for the position of a player. Only then issue
+   [#13](https://github.com/risenxxx/betting-tournament/issues/13) was opened, with numbers and acceptance criteria.
+4. **Change and review.** Pull request [#14](https://github.com/risenxxx/betting-tournament/pull/14) made the query faster. Codex reviewed it independently of its
+   author, Claude Code. The engineer asked for a
+   [direct comparison with the old version](https://github.com/risenxxx/betting-tournament/pull/14#discussion_r4967646618), also to rule out slower scoring. Three
+   pairs of runs were not clear, so more were added.
+5. **Result.** The [checks in CI](https://github.com/risenxxx/betting-tournament/actions/runs/50150146915) passed, the engineer
+   approved the merge, and [BENCHMARKS.md](BENCHMARKS.md) also says what did not improve.
+
 The skills are for [Claude Code](https://code.claude.com); nothing else in the repository needs them.
-[DECISIONS.md](DECISIONS.md), entry 16, says which reviews have and have not been done.
+[DECISIONS.md](DECISIONS.md), entry 16, says which reviews have and have not been done, and entry 28 why the work is split into
+issues and who merges.
 
 ## Operational limitations
 
