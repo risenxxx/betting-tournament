@@ -7,9 +7,17 @@ const emptyAsUnset = (value: unknown) => (value === '' ? undefined : value);
 /** PostgreSQL stores it in 32 bits, and 0 would switch the limit off. */
 const TimeoutMs = z.preprocess(emptyAsUnset, z.coerce.number().int().positive().max(2_147_483_647).default(5_000));
 
+/**
+ * Zod runs a refinement also for a value that `z.url()` has refused, and `new URL` throws for it. The error carries
+ * the whole value, password included, so it must not leave here.
+ */
+const parsedUrl = (value: string) => (URL.canParse(value) ? new URL(value) : undefined);
+const namesUser = (value: string) => (parsedUrl(value)?.username ?? '') !== '';
+
 /** A `%` that starts no escape passes `URL` and fails later, where the name and the password are decoded. */
 const decodableCredentials = (value: string) => {
-  const url = new URL(value);
+  const url = parsedUrl(value);
+  if (!url) return false;
   try {
     decodeURIComponent(url.username);
     decodeURIComponent(url.password);
@@ -22,7 +30,7 @@ const UNDECODABLE = { message: 'must have a name and a password in valid percent
 
 const PostgresUrl = z
   .url({ protocol: /^postgres(ql)?$/ })
-  .refine((value) => new URL(value).username !== '', { message: 'must name the login' })
+  .refine(namesUser, { message: 'must name the login' })
   .refine(decodableCredentials, UNDECODABLE);
 
 /** The login and the password are part of the URL, like in `MCP_DATABASE_URL`. */
@@ -30,7 +38,7 @@ const ManagementUrl = z.preprocess(
   emptyAsUnset,
   z
     .url({ protocol: /^https?$/ })
-    .refine((value) => new URL(value).username !== '', { message: 'must name the user' })
+    .refine(namesUser, { message: 'must name the user' })
     .refine(decodableCredentials, UNDECODABLE)
     .optional(),
 );

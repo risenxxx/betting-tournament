@@ -258,6 +258,7 @@ describe('the configuration', () => {
     ['another kind of URL', { MCP_DATABASE_URL: 'mysql://reader:hunter2-secret@127.0.0.1/tournament' }],
     ['text that is no URL', { MCP_DATABASE_URL: 'reader:hunter2-secret@127.0.0.1' }],
     ['a URL without a login', { MCP_DATABASE_URL: 'postgres://127.0.0.1/hunter2-secret' }],
+    ['a URL that cannot be parsed', { MCP_DATABASE_URL: 'postgres://reader:hunter2-secret@[' }],
     ['a password that cannot be decoded', { MCP_DATABASE_URL: 'postgres://reader:hunter2-secret%@127.0.0.1/db' }],
     ['a login that cannot be decoded', { MCP_DATABASE_URL: 'postgres://reader%zz:hunter2-secret@127.0.0.1/db' }],
     [
@@ -304,19 +305,20 @@ describe('the configuration', () => {
     }
   });
 
-  it.each(['amqp://user:hunter2-secret@127.0.0.1', 'http://user:hunter2-secret%@127.0.0.1'])(
-    'with the management URL %s, which is not valid, keeps the database tools working',
-    async (url) => {
-      write({ MCP_DATABASE_URL: mcpDatabaseUrl, MCP_RABBITMQ_MANAGEMENT_URL: url });
-      const started = await startServer(bare, directory);
-      const health = await call('get_queue_health', {}, started);
-      expect(health).toMatchObject({ status: 'unavailable', reason: 'invalid_configuration', main: null });
-      expect(JSON.stringify(health)).not.toContain('hunter2');
-      expect(started.stderr()).toContain('MCP_RABBITMQ_MANAGEMENT_URL');
-      expect(started.stderr()).not.toContain('hunter2-secret');
-      expect(await codes(started)).toEqual(['ok', 'ok', 'ok']);
-    },
-  );
+  it.each([
+    'amqp://user:hunter2-secret@127.0.0.1',
+    'http://user:hunter2-secret%@127.0.0.1',
+    'http://user:hunter2-secret@[',
+  ])('with the management URL %s, which is not valid, keeps the database tools working', async (url) => {
+    write({ MCP_DATABASE_URL: mcpDatabaseUrl, MCP_RABBITMQ_MANAGEMENT_URL: url });
+    const started = await startServer(bare, directory);
+    const health = await call('get_queue_health', {}, started);
+    expect(health).toMatchObject({ status: 'unavailable', reason: 'invalid_configuration', main: null });
+    expect(JSON.stringify(health)).not.toContain('hunter2');
+    expect(started.stderr()).toContain('MCP_RABBITMQ_MANAGEMENT_URL');
+    expect(started.stderr()).not.toContain('hunter2-secret');
+    expect(await codes(started)).toEqual(['ok', 'ok', 'ok']);
+  });
 });
 
 describe('inspect_bet', () => {

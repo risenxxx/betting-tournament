@@ -553,7 +553,9 @@ is switched off in `stryker.config.json`.
     this is a check and not a proof: two brokers with the same cluster name pass, and the monitoring user gets no wider
     permissions for a stronger one. With different endpoints the operator confirms that they are one cluster. The grant is one transaction and is rolled back when it fails. The proof
     runs after the commit, because an uncommitted login cannot connect; if it fails, the command fails without a success
-    message and the login stays where it was made, able to read only.
+    message and the login stays where it was made, able to read only. The broker has no transaction: its user is set up
+    after PostgreSQL, step by step, so a failure in between leaves the PostgreSQL login made and the broker user partly
+    changed. The command is idempotent, and running it again is the repair.
   - The server starts without a configuration and reads `.env.mcp` at every tool call. A client shows only "Connection
     closed" for a server that exits, and the client is often started before the file exists. Until `MCP_DATABASE_URL` is set
     the database tools answer `not_configured`; a value that cannot be used gives `invalid_configuration`, with the name of
