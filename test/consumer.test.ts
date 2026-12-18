@@ -179,6 +179,26 @@ describe('dead-lettering', () => {
       expect(await scores(db)).toMatchObject([{ player_id: 'alice', total_usd: '10' }]);
     },
   );
+
+  // DECISIONS 31: digits below a millisecond are not cut off. Before, both events were applied
+  // with the time cut to .000.
+  it.each([
+    ['bet.settled', 'settledAt', { ...settled({ betId: 'precise' }), settledAt: '2026-01-10T00:00:00.000100Z' }],
+    ['bet.rollback', 'rolledBackAt', { betId: 'precise', rolledBackAt: '2026-01-10T01:01:00.0001+01:00' }],
+  ])('dead-letters a %s whose %s is more precise than a millisecond', async (type, field, body) => {
+    await deliver('bet.settled', settled());
+    const line = await deliver(type, body);
+    expect(line).toMatchObject({ event: type, betId: 'precise', outcome: 'dead_lettered' });
+    expect(line?.reason).toContain(field);
+    expect(line?.reason).toContain('at most millisecond precision');
+    expect(await harness.nextDeadLetter()).toMatchObject({
+      routingKey: type,
+      body,
+      headers: { 'x-first-death-reason': 'rejected' },
+    });
+    expect(await bet(db, 'precise')).toBeUndefined();
+    expect(await scores(db)).toEqual([{ player_id: 'alice', total_usd: '10', last_changed_at: new Date(at(0)) }]);
+  });
 });
 
 describe('infrastructure failures', () => {

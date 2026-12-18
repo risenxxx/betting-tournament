@@ -29,11 +29,19 @@ export const Decimal = z
   .transform((value) => (value.includes('.') ? value.replace(/\.?0+$/, '') : value));
 
 /**
- * Any UTC offset is accepted; the result is always UTC with millisecond precision. In UTC the year must be
- * 0001-9999: JavaScript writes other years in a form that PostgreSQL rejects on every retry.
+ * Any UTC offset is accepted; the result is always UTC with millisecond precision. A JavaScript date cannot hold
+ * more, so a time with more precise digits is rejected instead of being cut: only zeros may follow the third digit
+ * of the fraction. In UTC the year must be 0001-9999: JavaScript writes other years in a form that PostgreSQL rejects
+ * on every retry.
  */
 export const Timestamp = z.iso
-  .datetime({ offset: true })
+  // `abort`: the checks below are for a valid time only.
+  .datetime({ offset: true, abort: true })
+  // The fraction is the only place with a dot, and the offset starts with `Z`, `+` or `-`, so no digit of it matches.
+  .refine(
+    (value) => !/\.\d{3}\d*[1-9]/.test(value),
+    'must have at most millisecond precision: digits after the third digit of the fraction must be 0',
+  )
   .transform((value) => new Date(value).toISOString())
   .refine((value) => /^(?!0000)\d{4}-/.test(value), 'must be between the years 0001 and 9999 in UTC');
 

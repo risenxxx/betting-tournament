@@ -114,6 +114,32 @@ it('breaks ties by the earlier change, then by player id', async () => {
   }
 });
 
+// DECISIONS 31: one millisecond decides a tie. A more precise time is rejected, so it cannot be cut to a millisecond
+// and enter the ranking with a time that the producer did not send.
+it('orders equal totals by a difference of one millisecond and keeps more precise times out', async () => {
+  const deliver = async (playerId: string, settledAt: string) => {
+    const seen = harness.log.length;
+    await harness.publish('bet.settled', { ...settled({ betId: playerId, playerId }), settledAt });
+    await harness.waitForLog(seen + 1);
+    return harness.log[seen]?.outcome;
+  };
+  // The names sort against the times, so only the time can give this order.
+  expect(await deliver('c-first', '2026-01-10T00:00:00.001Z')).toBe('applied');
+  expect(await deliver('b-second', '2026-01-10T02:00:00.002+02:00')).toBe('applied');
+  // Cut to .001, this player would tie with c-first and take rank 1 by name. Cut to .000, by time.
+  expect(await deliver('a-between', '2026-01-10T00:00:00.001900Z')).toBe('dead_lettered');
+  expect(await deliver('a-before', '2026-01-10T00:00:00.000900Z')).toBe('dead_lettered');
+
+  expect((await get('a-between')).body).toEqual({
+    top: [
+      { rank: 1, playerId: 'c-first', points: '10' },
+      { rank: 2, playerId: 'b-second', points: '10' },
+    ],
+    me: null,
+  });
+  expect((await get('a-before')).body.me).toBeNull();
+});
+
 // DECISIONS 11: a rolled back bet has no effect on the tie-break, as if it had never been placed.
 it.each([
   ['before', 11],

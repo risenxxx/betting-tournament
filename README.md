@@ -42,6 +42,24 @@ RabbitMQ UI is at http://localhost:15672 (`tournament` / `tournament`).
 To publish your own events, send `stake` and `winAmount` as decimal strings: `"winAmount": "20.50"`, not `"winAmount": 20.5`.
 A JSON number is dead-lettered. See [Monetary values](#monetary-values).
 
+The default tournament window is `1970-01-01T00:00:00Z` to `2100-01-01T00:00:00Z`: the start is included, the end is not. It is
+wide on purpose, so that the events of any other producer count, with past, current and near-future times in `settledAt`. A bet outside the window is
+acknowledged and ignored as `out_of_window`.
+
+The window is a setting of the deployment, `TOURNAMENT_START` and `TOURNAMENT_END`. The database keeps the window of its first
+start, so changing it needs a new database: see [Where the settings are](#where-the-settings-are) and
+[Starting the next tournament](#starting-the-next-tournament).
+
+Volumes of an older checkout hold the window `2026-12-01` to `2027-12-01`. The database refuses another one by design, so the
+app does not start:
+
+```
+This database belongs to the tournament 2026-12-01T00:00:00.000Z - 2027-12-01T00:00:00.000Z, but 1970-01-01T00:00:00.000Z - 2100-01-01T00:00:00.000Z is configured
+```
+
+If the volumes hold demo data only, delete them with `docker compose down --volumes` and start again. Otherwise keep the old
+dates in both `docker-compose.yml` and `.env`.
+
 ## Example messages
 
 Exchange `bets` (topic). The routing key is the event type.
@@ -91,6 +109,11 @@ expected:
 The rates in `USD_RATES` follow the same rules, and a rate must be greater than 0.
 
 ### Outcomes
+
+**Times are ISO 8601 with `Z` or an offset, with at most millisecond precision.** `2026-12-05T12:00:00.250+02:00` and
+`2026-12-05T10:00:00.250Z` are the same instant. A time with more precise digits, such as `10:00:00.000100Z`, is dead-lettered and
+never cut to milliseconds. Further digits that are all 0 lose nothing, so `.250000Z` is accepted as `.250Z`. The same holds for
+`TOURNAMENT_START` and `TOURNAMENT_END`: the app does not start with a more precise date.
 
 Every processed event produces one JSON log line with `event`, `betId`, `playerId` and `outcome`:
 
@@ -147,6 +170,8 @@ The assignment leaves these open. Reasons and alternatives are in [DECISIONS.md]
 - A rolled back bet counts as if it had never been placed, for points and for ties. `rolledBackAt` is stored for audit only; of
   several rollbacks of one bet, the earliest is kept.
 - A bet belongs to the tournament by its `settledAt`, however late it arrives.
+- Event times have millisecond precision. A more precise time is rejected, because cutting it could change a tie or hide a
+  different payload.
 - Players are ranked from 1 full point. Smaller wins still add up.
 - A rollback counts even after the end of the tournament. Results are never frozen.
 
@@ -202,7 +227,8 @@ new currency can be added at any time and is fixed from then on.
 - `producer.test.ts`: bet ids of a producer run.
 - `guard.test.ts`: the hook that blocks force pushes by coding agents.
 
-`scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API. CI runs all of this, with a minimum mutation
+`scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API. It also publishes one event as another
+producer would, through the HTTP API of RabbitMQ and with a `settledAt` of 2020. CI runs all of this, with a minimum mutation
 score of 95% for `src/scoring`.
 
 ### Performance

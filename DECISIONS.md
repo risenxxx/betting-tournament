@@ -145,6 +145,22 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   checked.
 - **Source:** agent proposal.
 
+### 29. What is the default tournament window?
+
+- **Decision:** `docker-compose.yml` and `.env.example` set `TOURNAMENT_START=1970-01-01T00:00:00Z` and
+  `TOURNAMENT_END=2100-01-01T00:00:00Z`. The application itself has no default: both settings stay required, and the rules of
+  entries 5 and 22 are unchanged.
+- **Why:** the assignment names no dates. With the former default, December 2026 to December 2027, a valid event of a reviewer's
+  own producer with an earlier `settledAt` was acknowledged and ignored, and nothing but a log line showed it. The bundled producer
+  hid this, because it uses `TOURNAMENT_START` as the time of its events.
+- **Alternatives:** a default in the code, which would let a real deployment start without dates; a window around the current
+  date, which still ignores older events.
+- **Consequences:** the demo shows `out_of_window` only for times before 1970 or from 2100 on, unless a narrower window is set. A real tournament sets its own dates. Narrowing
+  or otherwise changing the window later needs a new database (entry 22), and so does a start on volumes that recorded the former
+  default. A test
+  compares the two files, and the compose smoke test publishes an event with a `settledAt` of 2020.
+- **Source:** engineer.
+
 ## Idempotency
 
 ### 6. How is an event counted exactly once?
@@ -163,8 +179,8 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   it.
 - **Alternatives:** ignoring it as a duplicate; overwriting. Either copy could be the wrong one, so a person has to decide.
 - **Consequences:** this is the one case where arrival order matters. The hash is taken after normalisation, so `"10.0"` and
-  `"10"`, or the same instant in another time zone, are equal. Timestamps have millisecond precision, and their year in UTC
-  must be 0001-9999.
+  `"10"`, or the same instant in another time zone, are equal. Timestamps have millisecond precision, and a more precise one is
+  rejected before it is hashed (entry 31). Their year in UTC must be 0001-9999.
 - **Source:** engineer.
 
 ## Concurrent updates
@@ -278,6 +294,36 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
 stopped counting. It is for audit only and does not affect points or ranks. A repeated or later one is a `duplicate`. An earlier
 one is `applied`, because it changes the stored bet. First processed wins was rejected, because the stored bet would depend on
 delivery order. Times that were stored before this rule stay, because earlier ones were not kept.
+
+### 31. How precise are event times?
+
+- **Context:** timestamps are normalised with a JavaScript date, which holds milliseconds. Until
+  [issue #18](https://github.com/risenxxx/betting-tournament/issues/18) any number of fraction digits was accepted and the digits
+  after the third were cut off without a trace. `.000100Z` and `.000900Z` both became `.000Z`: two different settlement times were
+  equal in the tie-break, two payloads that differed only there had one hash and the second was a `duplicate`, and the earliest
+  `rolledBackAt` could lose its order.
+- **Decision:** milliseconds are the supported precision of `settledAt` and `rolledBackAt`. A timestamp with a digit other than 0
+  after the third fraction digit is rejected: dead-lettered and logged with the reason, like every invalid event. Further digits
+  that are all 0 are accepted, because nothing is lost: `.123000Z` is `.123Z`, with the same normalised value and the same hash.
+  `TOURNAMENT_START` and `TOURNAMENT_END` use the same schema, so the app refuses to start with a more precise date.
+- **Why:** nothing in the assignment needs more than milliseconds, and one millisecond already decides a tie. Rejecting keeps
+  invariant 8: precision is never dropped silently, and a person sees the event in the dead-letter queue.
+- **Alternatives:**
+  - Rejecting every fraction longer than three digits. Simpler to describe, but it turns away producers that only pad with zeros
+    and lose nothing.
+  - Keeping microseconds from validation to comparison, which PostgreSQL can store. It needs an own time parser, because a
+    JavaScript date cannot hold them. Rows that are already stored stay cut to milliseconds, so a redelivery of an old event with
+    microseconds would get another hash and look like a conflict. Not worth it without a business need.
+  - Rounding instead of cutting. It still changes the time that the producer sent.
+- **Consequences:**
+  - Hashes of events with up to millisecond precision do not change, so their redeliveries stay duplicates.
+  - A producer that sends microseconds or nanoseconds is now dead-lettered instead of being cut silently. Common sources are
+    Python `isoformat()`, Java `Instant.toString()`, Go `RFC3339Nano` and the .NET `"O"` format. Such a producer has to cut or
+    round to milliseconds itself, and then the choice is visible on its side.
+  - A redelivery of an event that was stored before this rule with digits below a millisecond is dead-lettered too, where it was a
+    `duplicate` before. The stored row stays as it is, with the time cut to milliseconds, and the score does not change.
+  - Rejected events can be published again with a supported time after a person has decided which one is right.
+- **Source:** engineer.
 
 ### 13. How is the position calculated?
 
