@@ -36,8 +36,8 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
 - **Context:** one accepted bet can be worth 18 digits, but JavaScript clients read JSON numbers exactly only up to 2^53.
 - **Decision:** a decimal string in `top` and `me`: `"points": "21"`. `rank` stays a number.
 - **Alternatives:** a JSON number, which showed 9007199254740993 points as 9007199254740992; both forms side by side.
-- **Consequences:** clients must parse the string. Event amounts are strings too, see entry 30: a number is exact only up to
-  2^53, and precision that was lost before the service cannot be detected in it.
+- **Consequences:** clients must parse the string. Event amounts are strings too, see entry 30: whole numbers are
+  exact only up to 2^53, many decimal fractions are not exact at all, and precision that was lost before the service cannot be detected in it.
 - **Source:** engineer.
 
 ### 30. Are event amounts strings or JSON numbers?
@@ -45,8 +45,9 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
 - **Context:** the assignment names `stake` and `winAmount` but not their JSON types. A producer may well send
   `"stake": 10, "winAmount": 20.5`. A JavaScript number cannot hold every decimal exactly: fractions such as 0.1 have no exact
   binary form, and whole numbers are exact only up to 2^53. Amounts may have 18 digits on each side of the point.
-- **Decision:** decimal strings only, in events and in `USD_RATES`. A JSON number is dead-lettered and never converted, not
-  even one that would survive the conversion, such as `10`. The log `reason` names the field and the expected form:
+- **Decision:** decimal strings only, in events and in `USD_RATES`. A JSON number is never converted, not even one
+  that would survive the conversion, such as `10`: an event with one is dead-lettered, and the app does not start with one in
+  `USD_RATES`. The log `reason` names the field and the expected form:
   `must be a decimal string such as "20.50", not a JSON number`, then `at stake`. The quick start and a table in README.md
   state the format.
 - **Alternatives:**
