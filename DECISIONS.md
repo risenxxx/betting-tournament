@@ -367,13 +367,15 @@ is switched off in `stryker.config.json`.
 
 ### 24. How are agents used?
 
-- **Decision:** two project agents and two skills, all native to Claude Code. `consistency-reviewer` can only read.
+- **Decision:** three project agents and two skills, all native to Claude Code. `consistency-reviewer` can only read.
   `test-engineer` derives expected results from the requirements. The main session judges their findings and fixes what is
-  confirmed. AGENTS.md holds the rules for any agent.
+  confirmed. `tournament-investigator` is not part of the development loop: it looks into a running tournament through the
+  read-only MCP server (entry 32) and reports to an engineer. AGENTS.md holds the rules for any agent.
 - **Why:** an author tends to test what the code does instead of what it should do. Separate contexts keep the review and the
   tests independent of the fix and of each other.
-- **Limits:** the reviewer's tool list is enforced. "Test files only" is enforced for edits by a hook, and is only an
-  instruction for shell commands. Neither is a security boundary.
+- **Limits:** the tool lists of the reviewer and the investigator are enforced. "Test files only" is enforced for edits by a
+  hook, and is only an instruction for shell commands. The same hook limits which files the investigator can read. None of
+  this is a security boundary; for the investigator, the credentials are (entry 32).
 
 ### 25. What decides that a change is good?
 
@@ -396,6 +398,59 @@ is switched off in `stryker.config.json`.
 - **Exceptions:** two changes of the documents have no issue, pull requests #10 and #15. The commit of #10 was pushed to `main`
   directly, as the engineer allowed, and GitHub then marked the pull request as merged.
 - **Source:** engineer.
+
+### 32. How can an agent investigate a running tournament?
+
+- **Context:** finding out why a score looks wrong needs the schema, several queries and the queue state. A shell or the
+  database login of the app would give an agent far more than that.
+- **Decision:** a separate MCP server over stdio with four read-only domain tools, and the agent `tournament-investigator`
+  that uses them. The server is not part of the HTTP app, which works without it. `check_scores_consistency` shares its query
+  with `pnpm reconcile`.
+- **Read-only by credentials, not by instructions.** The server gets a PostgreSQL login with `SELECT` on the application
+  tables and nothing else, and refuses to start with a superuser or a login that can write. Its RabbitMQ user has the tag
+  `management` and empty permissions, so it reads queue numbers over the management API and cannot publish, consume,
+  acknowledge, purge or delete. Its variables have their own names (`MCP_DATABASE_URL`), so it never uses the login of the app. The same CLI creates the
+  RabbitMQ user when it gets the management API with an administrator.
+- **Why corrective operations stay outside:** rebuilding scores or replaying dead letters through an agent would need an
+  approval for every single action, by a person, bound to the exact operation, environment and parameters, short-lived and
+  usable once, and given with credentials the agent never has, for example a signature from another device or a security key.
+  That is infrastructure of its own, with authentication, audit and recovery. Without it, a tool that writes is only as safe as
+  a prompt. Repairs stay with an engineer and the existing commands.
+- **Alternatives:**
+  - _Tools inside the HTTP app:_ ties diagnostics to the lifecycle and the write login of the app.
+  - _The v1 SDK package:_ it is in maintenance. The server uses the v2 packages of the official TypeScript SDK
+    (`@modelcontextprotocol/server`), in version 2.5.0: 2.6.0 was one day old, and the check of pnpm for the age of a release
+    refuses it. The check was not relaxed.
+  - _Creating the login in a migration:_ roles belong to the whole cluster, not to the database, and the password would be in
+    a committed file. _In an init script of the image:_ it runs only on empty volumes, and before the tables exist. So a CLI,
+    `pnpm grant-readonly`, creates it, and the one-off compose service `grant-readonly` runs that after the migrations. The
+    app does not depend on the service, so `docker compose up app` does not run it.
+  - _Relying on role defaults such as `default_transaction_read_only`:_ a session can switch them off. Grants cannot be
+    changed by the login they limit. The defaults are set too, and the server opens `READ ONLY` transactions with its own
+    timeout, but only the grants count.
+  - _The RabbitMQ tag `monitoring`:_ it sees all connections and channels. `management` with empty permissions is enough for
+    the queue numbers.
+  - _A tool that runs any `SELECT`:_ it cannot be bounded or tested, it lets the agent do money math outside the scoring rules,
+    and it reads every column that is added later.
+  - _Exposing logs:_ they hold what the tools lack (duplicates, `out_of_window`, reasons for dead letters), but there is no log
+    store here, and raw event text is untrusted input. The agent names them as evidence for an engineer to get.
+- **Consequences:**
+  - `inspect_bet` has three stored states and `not_found`, not the four cases the issue asks for. A rollback that came first
+    and was completed later is stored exactly like a bet that was settled and then rolled back (entry 9), so it is reported as
+    `rolled_back`. Telling them apart would need a new column, which changes how bets are written.
+  - `not_found` proves nothing: a bet outside the window is acknowledged and not stored (entry 5).
+  - Queue numbers are the current counters of the broker, a few seconds old, without history. A missing number is `null`,
+    not 0.
+  - Answers are bounded: at most 100 rows and 64 KB, with `truncated: true`, and a statement timeout. An error is a fixed code
+    without the message of the database.
+  - The login reads an explicit list of tables. A new table is not readable until it is added and the grant runs again.
+  - The grant command revokes `TEMPORARY` on the database and `CREATE` on the schema from `PUBLIC`, which also affects other
+    roles in that database that do not own it. The password is part of a `CREATE ROLE` or `ALTER ROLE` statement, so a server
+    that logs statements records it. A login that can only read can still call built-in functions that change no data.
+  - The agent's tool list and the hook that limits its `Read` are guardrails of Claude Code. Another MCP client has neither
+    and still cannot write.
+- **Source:** engineer for the goal, the four tools and the read-only rule. Agent proposal for the technical choices and for
+  the three bet states.
 
 ### How the workflow developed
 

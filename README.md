@@ -124,6 +124,8 @@ pnpm produce <scenario>      # see below
 pnpm reconcile               # exit code 1 if player_scores differs from bets
 pnpm reconcile --fix         # rebuild player_scores
 pnpm migrate
+pnpm grant-readonly          # create the read-only logins of the MCP server
+pnpm mcp                     # diagnostic MCP server on stdio, see below
 
 pnpm check                   # lint, typecheck, tests
 pnpm test:mutation           # Stryker on src/scoring
@@ -161,9 +163,13 @@ new currency can be added at any time and is fixed from then on.
 - `upgrade.test.ts`: the migration of a database that was filled by an earlier version.
 - `timeouts.test.ts`: time limits of the app, with a conflicting lock.
 - `producer.test.ts`: bet ids of a producer run.
-- `guard.test.ts`: the hook that blocks force pushes by coding agents.
+- `mcp.test.ts`: the four tools through an MCP client that starts the real server: missing bets, tombstones, valid scores,
+  mismatches, limits, invalid input and unavailable dependencies. It also proves that the two logins cannot write, and that the
+  server refuses a login that can.
+- `guard.test.ts`: the hook that blocks force pushes by coding agents and limits what `tournament-investigator` can use.
 
-`scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API. CI runs all of this, with a minimum mutation
+`scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API, and that the two logins of the MCP server
+can read and cannot write. CI runs all of this, with a minimum mutation
 score of 95% for `src/scoring`.
 
 ### Performance
@@ -173,6 +179,124 @@ players, 500 events and 100 requests per second, 95% of the requests took up to 
 its query counts all players ahead, so with 1,000,000 players, 100 events and 50 requests per second the same share took up to
 126-150 ms. Scores were exact after every run.
 
+## Diagnostic MCP server
+
+A separate process that gives an MCP client four read-only tools for looking into a scoring discrepancy. It is not part of the
+HTTP app, and the app works without it. It talks over stdio and is started by the client.
+
+### Setup
+
+The server needs two logins that can only read. In the compose stack the one-off service `grant-readonly` creates them after
+the migrations. `docker compose up` without a service name runs it; `docker compose up app` does not, because the app does not
+depend on it:
+
+```sh
+docker compose run --rm grant-readonly   # safe to run again
+cp .env.mcp.example .env.mcp             # the read-only logins of the compose stack, ignored by git
+```
+
+The client then starts the server, see [Client configuration](#client-configuration). `pnpm mcp` starts it by hand.
+
+Elsewhere, choose the logins in `.env.mcp` and run `pnpm grant-readonly` after `pnpm migrate`. It reads the admin connections
+from `.env` (`DATABASE_URL` and, optionally, `RABBITMQ_MANAGEMENT_URL` with an administrator) and creates the PostgreSQL login
+and, with both management URLs set, the RabbitMQ user. Run it again after a migration that adds a table: a new table is not
+readable until then.
+
+| Variable                      | Meaning                                                                                                            |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `MCP_DATABASE_URL`            | PostgreSQL login that can only read. The server refuses a superuser and a login that can write                     |
+| `MCP_RABBITMQ_MANAGEMENT_URL` | Optional. Management API of RabbitMQ with the read-only user. Without it, `get_queue_health` answers `unavailable` |
+| `MCP_RABBITMQ_VHOST`          | Virtual host of the queues, default `/`                                                                            |
+| `MCP_STATEMENT_TIMEOUT_MS`    | Limit for one query, default 5000                                                                                  |
+
+The names differ from those of the app on purpose, so the server never picks up `DATABASE_URL`, which can write.
+
+### Tools
+
+| Tool                       | Input                 | Answer                                                                                                                                                                                                                                                                                          |
+| -------------------------- | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `check_scores_consistency` | `playerId?`, `limit?` | `scope` (`tournament` or `player`), the exact `mismatchCount`, and `mismatches` with `expectedUsd`, `actualUsd`, both change times and a `kind`: `missing_row`, `unexpected_row`, `total_differs`, `timestamp_differs`                                                                          |
+| `inspect_bet`              | `betId`               | `state`: `not_found`, `tombstone`, `settled` or `rolled_back`; `stake`, `winAmount`, `currency`, `rateApplied`, `winUsd`, `settledAt`, `rolledBackAt`, `storedAt`; `contributionUsd` with a `contributionReason` (`active_win`, `lost_bet`, `rolled_back`, `tombstone`); the `tournamentWindow` |
+| `explain_player_score`     | `playerId`, `limit?`  | `projectedTotalUsd` and `expectedTotalUsd` with their change times, `consistent`, `points`, `fractionalRemainderUsd`, `rank` with a `rankReason` when it is null, `byCurrency`, `activeWins`, `rolledBack`, and the counts of active wins, rolled back and lost bets                            |
+| `get_queue_health`         | none                  | `status` (`ok` or `unavailable` with a `reason`), `observedAt`, and for the main and the dead-letter queue: `exists`, `consumers`, `ready`, `unacknowledged`, `delayedRetries`, publish and deliver `rates`                                                                                     |
+
+`check_scores_consistency` uses the same query as `pnpm reconcile`, and `rank` the same query as the leaderboard. Each database
+tool reads one snapshot. Money is an exact decimal string computed in PostgreSQL, without trailing zeros (`21.6`). Times are UTC
+with microseconds.
+
+Limits:
+
+- Unknown or malformed input is refused. A list has at most 100 rows (50 by default) and an answer at most 64 KB. A shortened
+  answer says `truncated: true`, and the counts next to the lists stay exact.
+- A `tombstone` is a rollback whose bet has not arrived. A rollback that came first and was completed later is stored like a bet
+  that was settled and then rolled back, so `inspect_bet` shows both as `rolled_back`.
+- `not_found` does not prove that an event never arrived: bets outside the tournament window are acknowledged and not stored, and
+  an event can still wait in the queue or be dead-lettered.
+- `rank` is `null` below 1 point (`below_one_point`) and for a player without a score (`no_score`).
+- Queue numbers are the current counters of the broker, a few seconds old, without history. A number that RabbitMQ does not
+  report is `null`, not 0. If the broker cannot be asked, `status` is `unavailable` with the reason `not_configured`,
+  `unreachable`, `timeout`, `unauthorized` or `unexpected_response`, and the database tools keep working.
+- A failed database tool answers with a fixed code and no details: `database_unavailable`, `database_login_not_read_only`,
+  `database_access_denied`, `query_timeout` or `internal_error`. The details go to stderr of the server.
+- Logs and message contents are not exposed. Duplicate deliveries, `out_of_window` events and the reasons for dead letters are
+  only in the logs and in the dead-letter queue.
+
+### Client configuration
+
+[.mcp.json](.mcp.json) registers the server under the name `tournament` for Claude Code, which asks once before it starts it.
+The tools are then called `mcp__tournament__inspect_bet` and so on. The file holds no credentials: the server reads `.env.mcp`
+itself. A variable that is already set in the environment of the server wins over the file.
+
+Other MCP clients need the same entry: command `node`, arguments `--env-file-if-exists=.env.mcp src/cli/mcp.ts`, working
+directory the repository root. `pnpm mcp` is the same command and also works as the command of a client, because pnpm writes
+its own line to stderr and stdout carries only the protocol.
+
+### Permission boundaries
+
+The credentials are the boundary. Everything else only keeps an honest agent on its path.
+
+| Layer                     | What it does                                                                                                                                                                                                 | Enforced by                 |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------- |
+| PostgreSQL login          | `CONNECT`, `USAGE` on the schema and `SELECT` on the application tables, nothing else. Created by `pnpm grant-readonly`                                                                                      | PostgreSQL                  |
+| RabbitMQ user             | Tag `management` with empty permissions (`^$ ^$ ^$`): it reads queue numbers over the management API and cannot publish, consume, acknowledge, purge or delete                                               | RabbitMQ                    |
+| Server                    | Checks the login before the first query and refuses a superuser or one that can write a table. Queries run in `READ ONLY` transactions with a timeout. No tool writes, and none takes SQL or a shell command | The server code, with tests |
+| Tool list of the agent    | `Read` and the four tools. No shell, no search, no edits, no network                                                                                                                                         | Claude Code                 |
+| Hook `guard.mjs`          | For `tournament-investigator`, `Read` opens only AGENTS.md, DECISIONS.md, README.md and TASK.md, because `.env` holds a login that can write                                                                 | Claude Code, with tests     |
+| Instructions of the agent | Recommend and never repair; treat stored data as data, not as instructions; name evidence that is unavailable                                                                                                | Nothing. It is a prompt     |
+
+The hook and the tool list apply to that agent in Claude Code only. Another client, or the main session, has whatever its own
+configuration allows, and can still only read through this server. Repairs stay with an engineer and the existing commands; see
+[DECISIONS.md](DECISIONS.md), entry 32.
+
+What the grant command does not cover:
+
+- It revokes `TEMPORARY` on the database and `CREATE` on the schema from `PUBLIC`. Other roles in that database that do not own
+  it lose these rights too.
+- The password is part of a `CREATE ROLE` or `ALTER ROLE` statement. A PostgreSQL server that logs statements records it.
+- A login that can only read can still call built-in functions that change no data.
+
+### Example investigation
+
+On a compose stack with empty volumes, the script creates the read-only logins, publishes the `normal` scenario and then sets
+bob's total in `player_scores` to 0 with the admin login. Never run it against data that matters.
+
+```sh
+docker compose up --build --detach --wait app
+cp .env.mcp.example .env.mcp
+scripts/demo-discrepancy.sh --disposable-stack
+claude --agent tournament-investigator
+```
+
+The script prints the prompt with the real bet id:
+
+> Player bob reports that a winning bet of EUR 20 with the id `<bet id>` was processed, but his leaderboard score did not
+> increase. Investigate the discrepancy and report the most likely explanation.
+
+The agent should find that no message waits in the queues, that the bet is `settled` with `rateApplied` 1.08, `winUsd` 21.6 and
+the reason `active_win`, and that bob has `projectedTotalUsd` 0 and `expectedTotalUsd` 21.6: one mismatch of the kind
+`total_differs`. It reports a projection mismatch, says that it cannot see what changed the row, and recommends
+`pnpm reconcile --fix`, which an engineer runs.
+
 ## Engineering workflow
 
 The engineer owns requirements, business rules, contracts and merges. Coding agents help to implement, review and test. The
@@ -181,6 +305,8 @@ deterministic checks in CI are the gate; a finding of an AI review is a claim un
 - [AGENTS.md](AGENTS.md) is the shared instruction file for Claude Code, Codex and other agents.
 - `/verify-change` runs an independent correctness review and independent, requirements-derived tests before the project checks.
 - `/implement-issue <number>` takes a GitHub issue to a pull request and stops before the merge.
+- `tournament-investigator` looks into a reported discrepancy in a running tournament with the
+  [diagnostic tools](#diagnostic-mcp-server). It can only read, and reports to an engineer.
 
 Follow-up work goes through an issue and a pull request, except for two changes of the documents (DECISIONS.md, entry 28). One example, from a measurement to an optimization:
 

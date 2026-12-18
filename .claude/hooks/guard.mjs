@@ -1,12 +1,19 @@
 // PreToolUse hook: exit code 2 blocks the tool call and shows stderr to the agent.
-// It stops honest mistakes. CI (scripts/check-migrations.sh) is the actual enforcement.
+// It stops honest mistakes. CI (scripts/check-migrations.sh) is the actual enforcement, and for
+// tournament-investigator the credentials of the MCP server are, which cannot write.
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 const MIGRATIONS = 'src/db/migrations';
+// What tournament-investigator may use. Its tool list says the same; this also limits what Read opens,
+// because .env holds credentials that can write.
+const INVESTIGATOR_DOCUMENTS = ['AGENTS.md', 'DECISIONS.md', 'README.md', 'TASK.md'];
+const INVESTIGATOR_TOOLS = ['check_scores_consistency', 'inspect_bet', 'explain_player_score', 'get_queue_health'].map(
+  (name) => `mcp__tournament__${name}`,
+);
 const root = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
-const { tool_input: input = {}, agent_type: agent } = JSON.parse(readFileSync(0, 'utf8'));
+const { tool_name: tool, tool_input: input = {}, agent_type: agent } = JSON.parse(readFileSync(0, 'utf8'));
 
 function block(reason) {
   console.error(reason);
@@ -17,7 +24,28 @@ function isCommitted(file) {
   return spawnSync('git', ['cat-file', '-e', `HEAD:${file}`], { cwd: root }).status === 0;
 }
 
-const target = input.file_path ?? input.notebook_path;
+// Follows symbolic links, so a link with an allowed name does not open another file.
+function realPath(file) {
+  try {
+    return realpathSync(file);
+  } catch {
+    return path.resolve(file);
+  }
+}
+
+if (agent === 'tournament-investigator') {
+  if (tool === 'Read') {
+    const file = typeof input.file_path === 'string' ? realPath(path.resolve(root, input.file_path)) : '';
+    if (!INVESTIGATOR_DOCUMENTS.some((name) => file === path.join(realPath(root), name))) {
+      block(`tournament-investigator reads only ${INVESTIGATOR_DOCUMENTS.join(', ')} in the repository root.`);
+    }
+  } else if (!INVESTIGATOR_TOOLS.includes(tool)) {
+    block(`tournament-investigator uses only Read and the diagnostic tools of the MCP server, not ${tool}.`);
+  }
+}
+
+// The rules below are about writes. The hook runs for every tool, and reading stays allowed.
+const target = tool === 'Read' ? undefined : (input.file_path ?? input.notebook_path);
 if (target) {
   const absolute = path.resolve(root, target);
   const directory = path.dirname(absolute);
