@@ -145,7 +145,10 @@ export interface ScoreExplanation {
   points: string;
   /** What the projected total has above its points. */
   fractionalRemainderUsd: string;
+  /** The first currencies by code, up to the limit. */
   byCurrency: { currency: string; activeWinCount: number; winAmount: string; winUsd: string }[];
+  /** All currencies with an active winning bet. */
+  currencyCount: number;
   activeWinCount: number;
   rolledBackCount: number;
   lostBetCount: number;
@@ -178,6 +181,9 @@ export async function explainPlayerScore(db: Db, playerId: string, limit: number
   const activeWinsOfPlayer = ofPlayer.where('status', '=', 'settled').where('win_usd', '>', '0');
   const counts = await ofPlayer
     .select([
+      sql<number>`(COUNT(DISTINCT currency) FILTER (WHERE status = 'settled' AND win_usd > 0))::int`.as(
+        'currencyCount',
+      ),
       sql<number>`(COUNT(*) FILTER (WHERE status = 'settled' AND win_usd > 0))::int`.as('activeWinCount'),
       sql<number>`(COUNT(*) FILTER (WHERE status = 'rolled_back'))::int`.as('rolledBackCount'),
       sql<number>`(COUNT(*) FILTER (WHERE status = 'settled' AND win_usd = 0))::int`.as('lostBetCount'),
@@ -192,6 +198,7 @@ export async function explainPlayerScore(db: Db, playerId: string, limit: number
     ])
     .groupBy('currency')
     .orderBy('currency')
+    .limit(limit)
     .$narrowType<{ currency: string }>()
     .execute();
 

@@ -30,14 +30,17 @@ const Output = z.object({
     .enum(['below_one_point', 'no_score'])
     .nullable()
     .describe('Why `rank` is null: players are ranked from 1 full point; `no_score` means no row at all.'),
-  byCurrency: z.array(
-    z.object({
-      currency: z.string(),
-      activeWinCount: z.number().int(),
-      winAmount: z.string().describe('Sum in the currency.'),
-      winUsd: z.string().describe('Sum in USD.'),
-    }),
-  ),
+  currencyCount: z.number().int().describe('Currencies with an active winning bet.'),
+  byCurrency: z
+    .array(
+      z.object({
+        currency: z.string(),
+        activeWinCount: z.number().int(),
+        winAmount: z.string().describe('Sum in the currency.'),
+        winUsd: z.string().describe('Sum in USD.'),
+      }),
+    )
+    .describe('By currency code, at most `limit` rows.'),
   activeWinCount: z.number().int(),
   rolledBackCount: z.number().int(),
   lostBetCount: z.number().int(),
@@ -60,7 +63,7 @@ export function registerExplainPlayerScore(server: McpServer, database: ReadOnly
         '`consistent` compares the projection with the bets by the rule of the reconciliation. Lost bets are only ' +
         'counted, and a rollback whose bet has not arrived has no player and appears nowhere here. Bets outside ' +
         'the tournament window are not stored. Amounts are exact decimal strings; times are UTC with ' +
-        'microseconds. Read-only.',
+        'microseconds. The lists are limited and the counts are exact. Read-only.',
       input: Input,
       output: Output,
     },
@@ -77,10 +80,11 @@ export function registerExplainPlayerScore(server: McpServer, database: ReadOnly
         rank: position?.rank ?? null,
         rankReason: position ? null : unrankedBecause,
         truncated:
+          explanation.byCurrency.length < explanation.currencyCount ||
           explanation.activeWins.length < explanation.activeWinCount ||
           explanation.rolledBack.length < explanation.rolledBackCount,
       };
-      return fitResponse(output, [output.activeWins, output.rolledBack]);
+      return fitResponse(output, [output.activeWins, output.rolledBack, output.byCurrency]);
     },
   );
 }

@@ -24,6 +24,7 @@ export type ErrorCode =
   | 'database_login_not_read_only'
   | 'database_access_denied'
   | 'query_timeout'
+  | 'response_too_large'
   | 'internal_error';
 
 const MESSAGES: Record<ErrorCode, string> = {
@@ -31,6 +32,7 @@ const MESSAGES: Record<ErrorCode, string> = {
   database_login_not_read_only: 'The configured PostgreSQL login can write, so the server refuses to use it.',
   database_access_denied: 'The configured PostgreSQL login may not read the tournament tables.',
   query_timeout: 'The query took longer than the configured limit and was cancelled.',
+  response_too_large: 'The stored data for this answer is larger than the limit of one response. Nothing was returned.',
   internal_error: 'The tool failed. The server log on stderr has the details.',
 };
 
@@ -38,7 +40,11 @@ const MESSAGES: Record<ErrorCode, string> = {
 const UNAVAILABLE = /^(08|28|3D|53|57P)/;
 const NETWORK = /^(ECONNREFUSED|ECONNRESET|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ETIMEDOUT|EPIPE|EAI_AGAIN)$/;
 
+/** An answer above the limit that has no list left to shorten: a single stored value is too long. */
+class ResponseTooLargeError extends Error {}
+
 function errorCode(error: unknown): ErrorCode {
+  if (error instanceof ResponseTooLargeError) return 'response_too_large';
   if (error instanceof OverPrivilegedError) return 'database_login_not_read_only';
   if (error instanceof AggregateError) return errorCode(error.errors[0]);
   if (!(error instanceof Error)) return 'internal_error';
@@ -88,7 +94,10 @@ export function fitResponse<T extends { truncated: boolean }>(
 
 const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
-/** Registers a read-only tool whose handler cannot throw to the client. */
+/**
+ * Registers a read-only tool whose handler cannot throw to the client and whose answer cannot exceed the limit,
+ * whatever the tool does to shorten its lists.
+ */
 export function registerReadOnlyTool<Input, Output extends Record<string, unknown>>(
   server: McpServer,
   name: string,
@@ -107,6 +116,7 @@ export function registerReadOnlyTool<Input, Output extends Record<string, unknow
     async (input: Input) => {
       try {
         const output = await run(input);
+        if (byteLength(output) > MAX_RESPONSE_BYTES) throw new ResponseTooLargeError(`${name}: answer above the limit`);
         return { content: [{ type: 'text' as const, text: JSON.stringify(output) }], structuredContent: output };
       } catch (error) {
         return failure(name, error);

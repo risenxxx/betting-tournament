@@ -47,10 +47,13 @@ const Count = z.number().int().nonnegative().optional();
 const Rate = z.object({ rate: z.number().nonnegative() }).optional();
 
 /**
- * Every counter is optional: right after a queue is declared the broker leaves them out, and `message_stats` is
- * missing until the first publish. A missing value is unknown, never 0.
+ * The name is required: without it the answer does not describe a queue, whatever its status is. Every counter is
+ * optional: right after a queue is declared the broker leaves them out, and `message_stats` is missing until the
+ * first publish. A missing value is unknown, never 0.
  */
 const QueueResponse = z.object({
+  name: z.string(),
+  vhost: z.string().optional(),
   consumers: Count,
   messages_ready: Count,
   messages_unacknowledged: Count,
@@ -86,6 +89,8 @@ export async function observeQueue(api: ManagementApi, queue: string): Promise<Q
     throw new ManagementError('unexpected_response');
   }
   if (!parsed.success) throw new ManagementError('unexpected_response');
+  const { name, vhost = api.vhost } = parsed.data;
+  if (name !== queue || vhost !== api.vhost) throw new ManagementError('unexpected_response');
   const stats = parsed.data.message_stats;
   return {
     exists: true,
@@ -99,9 +104,14 @@ export async function observeQueue(api: ManagementApi, queue: string): Promise<Q
   };
 }
 
+const InVhosts = z.array(z.object({ vhost: z.string() }));
+
 /**
  * Creates or updates the user that the diagnostic server reads queues with. Idempotent. `admin` needs the tag
  * `administrator`.
+ *
+ * The user is a dedicated one, so everything else it had is removed: other tags, its permissions on every other
+ * virtual host and all its topic permissions. Otherwise an earlier, wider setup would survive this command.
  */
 export async function ensureMonitoringUser(admin: ManagementApi, user: ManagementApi): Promise<void> {
   if (user.username === admin.username)
@@ -110,8 +120,29 @@ export async function ensureMonitoringUser(admin: ManagementApi, user: Managemen
     const response = await request(admin, 'PUT', path, body);
     if (!response.ok) throw new Error(`RabbitMQ management API answered ${response.status} to PUT ${path}`);
   };
+  /** The virtual hosts where the user has entries of the given kind. */
+  const vhostsWith = async (kind: 'permissions' | 'topic-permissions') => {
+    const response = await request(admin, 'GET', `users/${name}/${kind}`);
+    if (!response.ok) throw new Error(`RabbitMQ management API answered ${response.status} to GET users/…/${kind}`);
+    return [...new Set(InVhosts.parse(await response.json()).map((entry) => entry.vhost))];
+  };
+  const remove = async (kind: 'permissions' | 'topic-permissions', vhost: string) => {
+    const response = await request(admin, 'DELETE', `${kind}/${encodeURIComponent(vhost)}/${name}`);
+    if (!response.ok) throw new Error(`RabbitMQ management API answered ${response.status} to DELETE ${kind}`);
+  };
+
   const name = encodeURIComponent(user.username);
+  // Replaces the tags, so `management` is the only one.
   await put(`users/${name}`, { password: user.password, tags: 'management' });
   // No resource matches `^$`, so the user can configure, write and read nothing over AMQP.
   await put(`permissions/${encodeURIComponent(user.vhost)}/${name}`, { configure: '^$', write: '^$', read: '^$' });
+  for (const vhost of await vhostsWith('permissions')) {
+    if (vhost !== user.vhost) await remove('permissions', vhost);
+  }
+  for (const vhost of await vhostsWith('topic-permissions')) await remove('topic-permissions', vhost);
+
+  const left = [...(await vhostsWith('permissions')), ...(await vhostsWith('topic-permissions'))];
+  if (left.length !== 1 || left[0] !== user.vhost) {
+    throw new Error('The monitoring user still has permissions that this command did not set');
+  }
 }

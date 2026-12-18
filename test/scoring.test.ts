@@ -847,6 +847,7 @@ describe('diagnostics', () => {
       points: '0',
       fractionalRemainderUsd: '0',
       byCurrency: [],
+      currencyCount: 0,
       activeWinCount: 0,
       rolledBackCount: 0,
       lostBetCount: 0,
@@ -922,6 +923,7 @@ describe('diagnostics', () => {
           { currency: 'JPY', activeWinCount: 1, winAmount: '100', winUsd: '0.67' },
           { currency: 'USD', activeWinCount: 1, winAmount: '10.5', winUsd: '10.5' },
         ],
+        currencyCount: 3,
         activeWinCount: 4,
         rolledBackCount: 3,
         lostBetCount: 2,
@@ -946,7 +948,13 @@ describe('diagnostics', () => {
       const explained = await explainPlayerScore(db, 'alice', 2);
       expect(explained.activeWins.map((row) => row.betId)).toEqual(['eur-2', 'jpy-1']);
       expect(explained.rolledBack.map((row) => row.betId)).toEqual(['undone-1', 'undone-2']);
-      expect(explained).toMatchObject({ activeWinCount: 4, rolledBackCount: 3, projectedTotalUsd: '33.04' });
+      expect(explained.byCurrency.map((row) => row.currency)).toEqual(['EUR', 'JPY']);
+      expect(explained).toMatchObject({
+        currencyCount: 3,
+        activeWinCount: 4,
+        rolledBackCount: 3,
+        projectedTotalUsd: '33.04',
+      });
     });
 
     it('keeps a total with 18 integer and 20 fractional digits', async () => {

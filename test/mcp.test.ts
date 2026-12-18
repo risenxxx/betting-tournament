@@ -2,11 +2,13 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { sql } from 'kysely';
 import { spawnSync } from 'node:child_process';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { Connection } from 'rabbitmq-client';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createDb } from '../src/db/database.ts';
+import { findWriteAccess, grantReadOnly } from '../src/db/readonly-role.ts';
 import { fitResponse } from '../src/mcp/tools/shared.ts';
 import {
   DEAD_LETTER_EXCHANGE,
@@ -232,6 +234,7 @@ describe('explain_player_score', () => {
         { currency: 'JPY', activeWinCount: 1, winAmount: '100', winUsd: '0.67' },
         { currency: 'USD', activeWinCount: 1, winAmount: '10.5', winUsd: '10.5' },
       ],
+      currencyCount: 3,
       activeWinCount: 3,
       rolledBackCount: 1,
       lostBetCount: 1,
@@ -860,5 +863,332 @@ describe('start', () => {
     });
     expect(grant.status).toBe(1);
     expect(grant.stderr).toContain('must differ from the login that grants it');
+  });
+});
+
+// Review findings on the first version. Each test failed before its fix.
+describe('a login that could reach a write path another way', () => {
+  const reader = createDb(mcpDatabaseUrl);
+  afterAll(() => reader.destroy());
+  const regrant = () =>
+    grantReadOnly(admin, { role: 'mcp_reader', password: 'reader-secret', statementTimeoutMs: 5_000 });
+  const run = async (statements: string[]) => {
+    for (const statement of statements) await sql.raw(statement).execute(admin);
+  };
+  const dropSideRoles = [
+    'DROP OWNED BY mcp_side_writer',
+    'DROP ROLE mcp_side_writer',
+    'DROP ROLE IF EXISTS mcp_side_group',
+  ];
+
+  it('is refused at the start as a member of a role without INHERIT, and the grant takes the membership away', async () => {
+    await run([
+      'CREATE ROLE mcp_side_writer',
+      'GRANT INSERT, UPDATE, DELETE ON bets TO mcp_side_writer',
+      'GRANT mcp_side_writer TO mcp_reader WITH INHERIT FALSE, SET TRUE',
+    ]);
+    const update = (session: typeof reader) =>
+      sql`UPDATE bets SET stake = stake + 1 WHERE bet_id = 'bet-1'`.execute(session);
+    try {
+      await scoring.settle(settled());
+      const started = spawnSync('node', ['src/cli/mcp.ts'], { env: environment, encoding: 'utf8', input: '' });
+      expect(started.stderr).toContain('is not read-only: it is a member of the role mcp_side_writer');
+      expect(started.status).toBe(1);
+
+      await regrant();
+      expect(await findWriteAccess(reader)).toEqual([]);
+      await reader.connection().execute(async (session) => {
+        await sql`SET default_transaction_read_only = off`.execute(session);
+        try {
+          await expect(sql`SET ROLE mcp_side_writer`.execute(session)).rejects.toMatchObject({ code: '42501' });
+          await expect(update(session)).rejects.toMatchObject({ code: '42501' });
+        } finally {
+          await sql`RESET ALL`.execute(session);
+        }
+      });
+      expect(await sql`SELECT stake FROM bets`.execute(admin)).toMatchObject({ rows: [{ stake: '5' }] });
+    } finally {
+      await run(dropSideRoles);
+    }
+  });
+
+  // [what was done to the login or around it, what the check says, how to undo it, whether the grant repairs it]
+  it.each<[string, string[], RegExp, string[], boolean]>([
+    [
+      'a member of a role that is a member of a writer, both without INHERIT',
+      [
+        'CREATE ROLE mcp_side_writer',
+        'CREATE ROLE mcp_side_group',
+        'GRANT UPDATE ON bets TO mcp_side_writer',
+        'GRANT mcp_side_writer TO mcp_side_group WITH INHERIT FALSE',
+        'GRANT mcp_side_group TO mcp_reader WITH INHERIT FALSE',
+      ],
+      /^it is a member of the role mcp_side_group$/,
+      dropSideRoles,
+      true,
+    ],
+    [
+      'a member of pg_write_all_data',
+      ['GRANT pg_write_all_data TO mcp_reader'],
+      /it is a member of the role pg_write_all_data/,
+      [],
+      true,
+    ],
+    [
+      'a member of a role with nothing, with the ADMIN option only',
+      ['CREATE ROLE mcp_side_writer', 'GRANT mcp_side_writer TO mcp_reader WITH ADMIN TRUE, INHERIT FALSE, SET FALSE'],
+      /^it is a member of the role mcp_side_writer$/,
+      dropSideRoles,
+      true,
+    ],
+    ['allowed to create roles', ['ALTER ROLE mcp_reader CREATEROLE'], /^it has the attribute CREATEROLE$/, [], true],
+    [
+      'granted one column',
+      ['GRANT UPDATE (total_usd) ON player_scores TO mcp_reader'],
+      /^it can write public.player_scores$/,
+      [],
+      true,
+    ],
+    [
+      'granted a sequence',
+      ['CREATE SEQUENCE mcp_side_sequence', 'GRANT USAGE ON SEQUENCE mcp_side_sequence TO mcp_reader'],
+      /^it can change the sequence public.mcp_side_sequence$/,
+      ['DROP SEQUENCE mcp_side_sequence'],
+      true,
+    ],
+    [
+      'allowed to create in the schema',
+      ['GRANT CREATE ON SCHEMA public TO mcp_reader'],
+      /^it can create objects in the schema public$/,
+      [],
+      true,
+    ],
+    [
+      'allowed to create temporary tables',
+      ['GRANT TEMPORARY ON DATABASE postgres TO mcp_reader'],
+      /^it can create temporary tables in the database$/,
+      [],
+      true,
+    ],
+    [
+      'reading a table that everyone may write',
+      ['GRANT INSERT ON bets TO PUBLIC'],
+      /^it can write public.bets$/,
+      ['REVOKE INSERT ON bets FROM PUBLIC'],
+      false,
+    ],
+    [
+      'the owner of a table',
+      ['CREATE TABLE mcp_side_table (id int)', 'ALTER TABLE mcp_side_table OWNER TO mcp_reader'],
+      /^it owns the relation public.mcp_side_table$/,
+      ['DROP TABLE mcp_side_table'],
+      false,
+    ],
+    [
+      'the owner of a schema',
+      ['CREATE SCHEMA mcp_side_schema AUTHORIZATION mcp_reader'],
+      /^it owns the schema mcp_side_schema$/,
+      ['DROP SCHEMA mcp_side_schema'],
+      false,
+    ],
+    [
+      'allowed to call a function that writes with the rights of its owner',
+      [`CREATE FUNCTION mcp_side_repair() RETURNS void LANGUAGE sql SECURITY DEFINER AS 'DELETE FROM player_scores'`],
+      /^it can run public.mcp_side_repair with the rights of its owner$/,
+      ['DROP FUNCTION mcp_side_repair'],
+      false,
+    ],
+  ])('is refused when it is %s', async (_, setup, refusal, undo, repairedByGrant) => {
+    expect(await findWriteAccess(reader)).toEqual([]);
+    try {
+      await run(setup);
+      expect((await findWriteAccess(reader)).join('\n')).toMatch(new RegExp(refusal.source, 'm'));
+      // What is not a property of the login alone is left as it is, and the grant says why it cannot finish.
+      const refused = await regrant().then(
+        () => '',
+        (error: unknown) => String(error),
+      );
+      expect(refused).toMatch(repairedByGrant ? /^$/ : new RegExp(refusal.source.replaceAll(/[\^$]/g, '')));
+      expect((await findWriteAccess(reader)).length === 0).toBe(repairedByGrant);
+    } finally {
+      await run(undo);
+      await regrant();
+    }
+    expect(await findWriteAccess(reader)).toEqual([]);
+  });
+});
+
+describe('the RabbitMQ user after the grant runs again', () => {
+  const adminUrl = new URL(inject('rabbitmqManagementUrl'));
+  const monitor = new URL(mcpManagementUrl);
+  const basic = (url: URL) => `Basic ${Buffer.from(`${url.username}:${url.password}`).toString('base64')}`;
+  const api = (as: URL, method: string, path: string, body?: unknown) =>
+    fetch(`${adminUrl.origin}/api/${path}`, {
+      method,
+      headers: { authorization: basic(as), 'content-type': 'application/json' },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  const grant = () =>
+    spawnSync('node', ['src/cli/grant-readonly.ts'], {
+      env: {
+        PATH: environment.PATH,
+        DATABASE_URL: config.DATABASE_URL,
+        MCP_DATABASE_URL: mcpDatabaseUrl,
+        RABBITMQ_MANAGEMENT_URL: adminUrl.href,
+        MCP_RABBITMQ_MANAGEMENT_URL: mcpManagementUrl,
+      },
+      encoding: 'utf8',
+    });
+  const publishElsewhere = () =>
+    api(monitor, 'POST', 'exchanges/mcp-other/amq.default/publish', {
+      properties: {},
+      routing_key: 'kept',
+      payload: '{}',
+      payload_encoding: 'string',
+    });
+
+  it('has no permissions on another virtual host and only the tag management', async () => {
+    const everything = { configure: '.*', write: '.*', read: '.*' };
+    await api(adminUrl, 'PUT', 'vhosts/mcp-other');
+    try {
+      await api(adminUrl, 'PUT', 'permissions/mcp-other/guest', everything);
+      await api(adminUrl, 'PUT', 'queues/mcp-other/kept', { durable: true });
+      await api(adminUrl, 'PUT', 'permissions/mcp-other/mcp_monitor', everything);
+      await api(adminUrl, 'PUT', 'topic-permissions/mcp-other/mcp_monitor', { exchange: '', write: '.*', read: '.*' });
+      await api(adminUrl, 'PUT', 'topic-permissions/%2F/mcp_monitor', { exchange: '', write: '.*', read: '.*' });
+      await api(adminUrl, 'PUT', 'users/mcp_monitor', { password: monitor.password, tags: 'administrator,monitoring' });
+      expect((await publishElsewhere()).status).toBe(200);
+
+      const granted = grant();
+      expect(granted.stderr).toBe('');
+      expect(granted.status).toBe(0);
+
+      const user = await (await api(adminUrl, 'GET', 'users/mcp_monitor')).json();
+      expect(user).toMatchObject({ tags: ['management'] });
+      expect(await (await api(adminUrl, 'GET', 'users/mcp_monitor/permissions')).json()).toEqual([
+        { user: 'mcp_monitor', vhost: '/', configure: '^$', write: '^$', read: '^$' },
+      ]);
+      expect(await (await api(adminUrl, 'GET', 'users/mcp_monitor/topic-permissions')).json()).toEqual([]);
+      // The virtual host is not even visible to the user any more.
+      expect([401, 404]).toContain((await publishElsewhere()).status);
+      expect(await call('get_queue_health')).toMatchObject({ status: 'ok' });
+    } finally {
+      await api(adminUrl, 'DELETE', 'vhosts/mcp-other');
+      grant();
+    }
+  });
+});
+
+describe('a result that cannot be made small enough', () => {
+  it('limits the currency rows of a player and counts them all', async () => {
+    // Stored data is not trusted to have the sizes that events have: 300 currencies with names of 300 characters.
+    await sql`
+      INSERT INTO bets (bet_id, player_id, currency, stake, win_amount, rate_applied, win_usd, status, settled_at,
+                        payload_hash)
+      SELECT 'bet-' || n, 'polyglot', lpad(n::text, 300, 'C'), 1, 2, 1.5, 3, 'settled', ${at(0)}::timestamptz, 'hash'
+      FROM generate_series(1, 300) AS n
+    `.execute(admin);
+
+    const result = await server.client.callTool({
+      name: 'explain_player_score',
+      arguments: { playerId: 'polyglot', limit: 100 },
+    });
+    expect(Buffer.byteLength(text(result))).toBeLessThanOrEqual(64 * 1024);
+    const explained = z.looseObject({ byCurrency: z.array(z.unknown()) }).parse(result.structuredContent);
+    expect(explained.byCurrency.length).toBeLessThanOrEqual(100);
+    expect(explained.byCurrency.length).toBeGreaterThan(30);
+    expect(explained).toMatchObject({ currencyCount: 300, activeWinCount: 300, truncated: true });
+
+    const few = await call('explain_player_score', { playerId: 'polyglot', limit: 2 });
+    expect(few).toMatchObject({ currencyCount: 300, truncated: true });
+    expect(few['byCurrency']).toHaveLength(2);
+  });
+
+  const tooLarge = {
+    error: {
+      code: 'response_too_large',
+      message: 'The stored data for this answer is larger than the limit of one response. Nothing was returned.',
+    },
+  };
+
+  it('is an error with a fixed code for a score whose total alone is too long', async () => {
+    await sql`
+      INSERT INTO player_scores (player_id, total_usd, last_changed_at)
+      VALUES ('whale', power(10::numeric, 70000), ${at(0)}::timestamptz)
+    `.execute(admin);
+    expect(JSON.parse(await failure('explain_player_score', { playerId: 'whale' }))).toEqual(tooLarge);
+    // Here the long value is in a list, which can be shortened.
+    expect(await call('check_scores_consistency', { playerId: 'whale' })).toEqual({
+      scope: 'player',
+      mismatchCount: 1,
+      mismatches: [],
+      truncated: true,
+    });
+    expect(await call('check_scores_consistency', { playerId: 'nobody' })).toMatchObject({ mismatchCount: 0 });
+  });
+
+  it('is an error with a fixed code for a bet with an oversized stored field', async () => {
+    await sql`
+      INSERT INTO bets (bet_id, player_id, currency, stake, win_amount, rate_applied, win_usd, status, settled_at,
+                        payload_hash)
+      VALUES ('huge', 'alice', repeat('C', 70000), 1, 2, 1.5, 3, 'settled', ${at(0)}::timestamptz, 'hash')
+    `.execute(admin);
+    expect(JSON.parse(await failure('inspect_bet', { betId: 'huge' }))).toEqual(tooLarge);
+    expect(await call('inspect_bet', { betId: 'bet-1' })).toMatchObject({ state: 'not_found' });
+  });
+});
+
+describe('an answer of the management API that does not describe the queue', () => {
+  let body: (queue: string) => unknown = () => ({});
+  const broker = createHttpServer((request, response) => {
+    const queue = decodeURIComponent(request.url?.split('/').at(-1) ?? '');
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body(queue)));
+  });
+  let fake: Server;
+
+  beforeAll(async () => {
+    await new Promise((resolve) => broker.listen(0, '127.0.0.1', () => resolve(undefined)));
+    const address = broker.address();
+    if (address === null || typeof address === 'string') throw new Error('no port');
+    fake = await startServer({
+      ...environment,
+      MCP_RABBITMQ_MANAGEMENT_URL: `http://user:pass@127.0.0.1:${address.port}`,
+    });
+  });
+  afterAll(() => new Promise((resolve) => broker.close(resolve)));
+
+  it.each<[string, (queue: string) => unknown]>([
+    ['an error object', () => ({ error: 'bad' })],
+    ['an empty object', () => ({})],
+    ['another queue', () => ({ name: 'another', vhost: '/', messages_ready: 0 })],
+    ['the queue of another virtual host', (name) => ({ name, vhost: 'another', messages_ready: 0 })],
+    ['a list', (name) => [{ name, vhost: '/' }]],
+  ])('is unavailable, not an empty queue: %s', async (_, answer) => {
+    body = answer;
+    expect(await call('get_queue_health', {}, fake)).toMatchObject({
+      status: 'unavailable',
+      reason: 'unexpected_response',
+      main: null,
+      deadLetter: null,
+    });
+  });
+
+  it('accepts the named queue without counters as unknown, with or without the virtual host', async () => {
+    const unknown = {
+      exists: true,
+      consumers: null,
+      ready: null,
+      unacknowledged: null,
+      delayedRetries: null,
+      rates: null,
+    };
+    for (const answer of [(name: string) => ({ name, vhost: '/' }), (name: string) => ({ name })]) {
+      body = answer;
+      expect(await call('get_queue_health', {}, fake)).toMatchObject({
+        status: 'ok',
+        main: unknown,
+        deadLetter: unknown,
+      });
+    }
   });
 });

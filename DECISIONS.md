@@ -407,9 +407,12 @@ is switched off in `stryker.config.json`.
   that uses them. The server is not part of the HTTP app, which works without it. `check_scores_consistency` shares its query
   with `pnpm reconcile`.
 - **Read-only by credentials, not by instructions.** The server gets a PostgreSQL login with `SELECT` on the application
-  tables and nothing else, and refuses to start with a superuser or a login that can write. Its RabbitMQ user has the tag
-  `management` and empty permissions, so it reads queue numbers over the management API and cannot publish, consume,
-  acknowledge, purge or delete. Its variables have their own names (`MCP_DATABASE_URL`), so it never uses the login of the app. The same CLI creates the
+  tables and nothing else, and refuses to start with a login that could write: a superuser or another special attribute, a
+  membership in any role whatever its `INHERIT` and `SET` options are (`SET ROLE` reaches what is not inherited, and the
+  predefined roles such as `pg_write_all_data` are roles too), the ownership of an object, a privilege on a table, a column
+  or a sequence, also through `PUBLIC`, the right to create objects, or a `SECURITY DEFINER` function it may call. Its
+  RabbitMQ user has only the tag `management`, empty permissions on its virtual host and none on any other, so it reads queue
+  numbers over the management API and cannot publish, consume, acknowledge, purge or delete. Its variables have their own names (`MCP_DATABASE_URL`), so it never uses the login of the app. The same CLI creates the
   RabbitMQ user when it gets the management API with an administrator.
 - **Why corrective operations stay outside:** rebuilding scores or replaying dead letters through an agent would need an
   approval for every single action, by a person, bound to the exact operation, environment and parameters, short-lived and
@@ -425,6 +428,10 @@ is switched off in `stryker.config.json`.
     a committed file. _In an init script of the image:_ it runs only on empty volumes, and before the tables exist. So a CLI,
     `pnpm grant-readonly`, creates it, and the one-off compose service `grant-readonly` runs that after the migrations. The
     app does not depend on the service, so `docker compose up app` does not run it.
+  - _Refusing a login that is a member of a role, instead of revoking the membership:_ the logins are dedicated to the server,
+    and the command already revokes everything before it grants, so it revokes memberships, other tags and permissions on
+    other virtual hosts too. It refuses only what does not belong to the login and may be needed by others: a privilege of
+    `PUBLIC`, the ownership of an object, a `SECURITY DEFINER` function. Then it changes nothing and names the reason.
   - _Relying on role defaults such as `default_transaction_read_only`:_ a session can switch them off. Grants cannot be
     changed by the login they limit. The defaults are set too, and the server opens `READ ONLY` transactions with its own
     timeout, but only the grants count.
@@ -441,12 +448,16 @@ is switched off in `stryker.config.json`.
   - `not_found` proves nothing: a bet outside the window is acknowledged and not stored (entry 5).
   - Queue numbers are the current counters of the broker, a few seconds old, without history. A missing number is `null`,
     not 0.
-  - Answers are bounded: at most 100 rows and 64 KB, with `truncated: true`, and a statement timeout. An error is a fixed code
-    without the message of the database.
+  - Answers are bounded: at most 100 rows in every list and 64 KB, with `truncated: true`, and a statement timeout. A single
+    stored value that is too long gives the error `response_too_large`, not a larger answer. An error is a fixed code without
+    the message of the database.
+  - A queue answer must name the queue that was asked for. Anything else is `unexpected_response`, not a queue without
+    numbers.
   - The login reads an explicit list of tables. A new table is not readable until it is added and the grant runs again.
   - The grant command revokes `TEMPORARY` on the database and `CREATE` on the schema from `PUBLIC`, which also affects other
     roles in that database that do not own it. The password is part of a `CREATE ROLE` or `ALTER ROLE` statement, so a server
-    that logs statements records it. A login that can only read can still call built-in functions that change no data.
+    that logs statements records it. A login that can only read can still call built-in functions that change no application data, such as `lo_creat`, and
+    the check sees only this database: `PUBLIC` can connect to other databases of the cluster unless that is revoked there.
   - The agent's tool list and the hook that limits its `Read` are guardrails of Claude Code. Another MCP client has neither
     and still cannot write.
 - **Source:** engineer for the goal, the four tools and the read-only rule. Agent proposal for the technical choices and for
