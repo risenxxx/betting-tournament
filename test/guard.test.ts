@@ -67,6 +67,8 @@ it.each([
   'mcp__tournament__inspect_bet',
   'mcp__tournament__explain_player_score',
   'mcp__tournament__get_queue_health',
+  // How a subagent hands its report back. Without it the investigation ends without an answer.
+  'SubagentHandback',
 ])('lets the investigator call %s', (tool_name) => {
   expect(hook({ tool_name, tool_input: {}, agent_type: investigator })).toBe(0);
 });
@@ -82,6 +84,11 @@ it.each([
   ['mcp__tournament__rebuild_scores', {}],
   ['mcp__other__inspect_bet', {}],
   ['mcp__tournament__inspect_bet_x', {}],
+  ['SubagentHandbackX', {}],
+  ['subagenthandback', {}],
+  ['Subagent', {}],
+  ['mcp__tournament__SubagentHandback', {}],
+  ['mcp__other__SubagentHandback', {}],
 ])('refuses the investigator the tool %s', (tool_name, tool_input) => {
   expect(hook({ tool_name, tool_input, agent_type: investigator })).toBe(2);
 });

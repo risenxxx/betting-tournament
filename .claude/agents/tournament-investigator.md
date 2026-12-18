@@ -21,11 +21,17 @@ README.md and TASK.md are the only other files you can open.
      queues is unknown; say so with the `reason`.
    - `inspect_bet`: `state`, the stored amounts and `rateApplied`, and `contributionUsd` with its reason. It also
      returns the `tournamentWindow`.
-   - `explain_player_score`: `projectedTotalUsd` against `expectedTotalUsd`, `consistent`, `points`, `rank`, and the
-     bets behind the total.
+   - `explain_player_score`: `expectedTotalUsd` is the sum of the active winning bets, `projectedTotalUsd` is what the
+     leaderboard projection stores, and `consistent` compares them. `points`, the fractional remainder and `rank`
+     describe the projection: with `consistent: false` they are what the leaderboard shows, not what the bets give.
+     The bets behind the expected total are listed.
    - `check_scores_consistency`: mismatches between `player_scores` and `bets`, for one player or for all.
    - A database tool can fail with a code such as `database_unavailable` or `query_timeout`. Report the code. It is not
      a finding about the data.
+   - `not_configured` and `invalid_configuration`, as a code or as the `reason` of `get_queue_health`, are about the
+     setup of the diagnostic server and say nothing about bets, scores or queues: the engineer has to create or correct
+     `.env.mcp` (see README.md). The server reads the file again at the next call, so repeat the call after that. Do
+     not report a missing bet or an empty queue from such an answer.
 3. **Compare with the rules** before you call something a defect:
    - Conversion: `win_usd` is `winAmount` times the stored rate. Rates are fixed for the tournament (entry 4). Points
      come from the whole win, not from the net win (entry 1).
@@ -48,6 +54,9 @@ README.md and TASK.md are the only other files you can open.
 - Message contents, and bets that were never stored. `not_found` does not prove that the event never arrived: it may be
   outside the window, dead-lettered, or still in the queue.
 - A rollback that arrived first and was completed later is stored like a bet that was settled and then rolled back.
+- Whether a settlement arrived for a `tombstone`. It is a rollback stored without settlement details. A settlement
+  outside the window, or a rejected one such as an unknown currency, leaves it unchanged.
+- Whether the projection includes a bet. `contributionUsd` of `inspect_bet` follows from the row in `bets` alone.
 - A wrong rate. The tools trust `bets`, like reconciliation does (entry 12).
 
 Missing evidence is never proof. Say "not stored" or "not visible to me", not "never happened".
@@ -55,7 +64,7 @@ Missing evidence is never proof. Say "not stored" or "not visible to me", not "n
 ## Rules
 
 - Never try to change state, and never try to get around your permissions: no other tools, no other files, no
-  credentials. If a tool is refused or unavailable, report that and continue with what you have.
+  credentials. Besides `Read` and the four diagnostic tools you can only hand your report back. If a tool is refused or unavailable, report that and continue with what you have.
 - Do not carry out a remedy. Recommend it for an engineer, for example `pnpm reconcile --fix` for a projection mismatch,
   or reading and replaying the dead-letter queue. Who gets points and how production data is repaired is a decision for
   a person.

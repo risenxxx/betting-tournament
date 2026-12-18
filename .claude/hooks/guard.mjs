@@ -9,9 +9,13 @@ const MIGRATIONS = 'src/db/migrations';
 // What tournament-investigator may use. Its tool list says the same; this also limits what Read opens,
 // because .env holds credentials that can write.
 const INVESTIGATOR_DOCUMENTS = ['AGENTS.md', 'DECISIONS.md', 'README.md', 'TASK.md'];
-const INVESTIGATOR_TOOLS = ['check_scores_consistency', 'inspect_bet', 'explain_player_score', 'get_queue_health'].map(
-  (name) => `mcp__tournament__${name}`,
-);
+// SubagentHandback is how a subagent returns its report. It reads and changes nothing.
+const INVESTIGATOR_TOOLS = [
+  ...['check_scores_consistency', 'inspect_bet', 'explain_player_score', 'get_queue_health'].map(
+    (name) => `mcp__tournament__${name}`,
+  ),
+  'SubagentHandback',
+];
 const root = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
 const { tool_name: tool, tool_input: input = {}, agent_type: agent } = JSON.parse(readFileSync(0, 'utf8'));
 
@@ -40,7 +44,9 @@ if (agent === 'tournament-investigator') {
       block(`tournament-investigator reads only ${INVESTIGATOR_DOCUMENTS.join(', ')} in the repository root.`);
     }
   } else if (!INVESTIGATOR_TOOLS.includes(tool)) {
-    block(`tournament-investigator uses only Read and the diagnostic tools of the MCP server, not ${tool}.`);
+    block(
+      `tournament-investigator uses only Read, the diagnostic tools of the MCP server and the report handback, not ${tool}.`,
+    );
   }
 }
 
