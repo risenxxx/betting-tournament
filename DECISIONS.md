@@ -442,13 +442,15 @@ is switched off in `stryker.config.json`.
 
 ### 24. How are agents used?
 
-- **Decision:** two project agents and two skills, all native to Claude Code. `consistency-reviewer` can only read.
+- **Decision:** three project agents and two skills, all native to Claude Code. `consistency-reviewer` can only read.
   `test-engineer` derives expected results from the requirements. The main session judges their findings and fixes what is
-  confirmed. AGENTS.md holds the rules for any agent.
+  confirmed. `tournament-investigator` is not part of the development loop: it looks into a running tournament through the
+  read-only MCP server (entry 32) and reports to an engineer. AGENTS.md holds the rules for any agent.
 - **Why:** an author tends to test what the code does instead of what it should do. Separate contexts keep the review and the
   tests independent of the fix and of each other.
-- **Limits:** the reviewer's tool list is enforced. "Test files only" is enforced for edits by a hook, and is only an
-  instruction for shell commands. Neither is a security boundary.
+- **Limits:** the tool lists of the reviewer and the investigator are enforced. "Test files only" is enforced for edits by a
+  hook, and is only an instruction for shell commands. The same hook limits which files the investigator can read. None of
+  this is a security boundary; for the investigator, the credentials are (entry 32).
 
 ### 25. What decides that a change is good?
 
@@ -471,6 +473,115 @@ is switched off in `stryker.config.json`.
 - **Exceptions:** two changes of the documents have no issue, pull requests #10 and #15. The commit of #10 was pushed to `main`
   directly, as the engineer allowed, and GitHub then marked the pull request as merged.
 - **Source:** engineer.
+
+### 32. How can an agent investigate a running tournament?
+
+- **Context:** finding out why a score looks wrong needs the schema, several queries and the queue state. A shell or the
+  database login of the app would give an agent far more than that.
+- **Decision:** a separate MCP server over stdio with four read-only domain tools, and the agent `tournament-investigator`
+  that uses them. The server is not part of the HTTP app, which works without it. `check_scores_consistency` shares its query
+  with `pnpm reconcile`.
+- **Read-only by credentials, not by instructions.** The server gets a PostgreSQL login with `SELECT` on the application
+  tables. The grant command does not remove read privileges in other schemas. The server refuses to query with a login that could write: a superuser or another special attribute, a
+  membership in any role whatever its `INHERIT` and `SET` options are (`SET ROLE` reaches what is not inherited, and the
+  predefined roles such as `pg_write_all_data` are roles too), the ownership of an object of any kind (PostgreSQL records every owner in `pg_shdepend` for `DROP OWNED`, so relations, functions, types, collations, publications, large objects, other databases and the rest are covered in one pass), any privilege but `SELECT` on a table, a column
+  or a sequence, also through `PUBLIC` (`REFERENCES` and `TRIGGER` change how a table behaves for its writers, `MAINTAIN`
+  refreshes a materialized view), the right to create objects, a `SECURITY DEFINER` function it may call, or default
+  privileges that would give it or `PUBLIC` more than reading on objects created later. The login that is checked is the one
+  of the session, `session_user`: a `role` setting in the options of the URL or of the login changes `current_user` only, the
+  session can undo it with `RESET ROLE`, and it is refused by itself. `session_authorization` cannot be set at connection
+  start. Its
+  RabbitMQ user has only the tag `management`, empty permissions on its virtual host and none on any other, so it reads queue
+  numbers over the management API and cannot publish, consume, acknowledge, purge or delete. The grant command reads this
+  state back from the broker and fails unless it is exact. The server checks before its first queue request what the user
+  can see of itself: `/api/whoami` for the tags and `/api/vhosts`, which lists the virtual hosts where it has permissions.
+  The patterns of the permissions are readable by an administrator only, so the server cannot check them. Its variables have their own names (`MCP_DATABASE_URL`), so it never uses the login of the app. The same CLI creates the
+  RabbitMQ user when it gets the management API with an administrator.
+- **Why corrective operations stay outside:** rebuilding scores or replaying dead letters through an agent would need an
+  approval for every single action, by a person, bound to the exact operation, environment and parameters, short-lived and
+  usable once, and given with credentials the agent never has, for example a signature from another device or a security key.
+  That is infrastructure of its own, with authentication, audit and recovery. Without it, a tool that writes is only as safe as
+  a prompt. Repairs stay with an engineer and the existing commands.
+- **Alternatives:**
+  - _Tools inside the HTTP app:_ ties diagnostics to the lifecycle and the write login of the app.
+  - _The v1 SDK package:_ it is in maintenance. The server uses the v2 packages of the official TypeScript SDK
+    (`@modelcontextprotocol/server`), in version 2.5.0: 2.6.0 was one day old, and the check of pnpm for the age of a release
+    refuses it. The check was not relaxed.
+  - _Creating the login in a migration:_ roles belong to the whole cluster, not to the database, and the password would be in
+    a committed file. _In an init script of the image:_ it runs only on empty volumes, and before the tables exist. So a CLI,
+    `pnpm grant-readonly`, creates it, and the one-off compose service `grant-readonly` runs that after the migrations. The
+    app does not depend on the service, so `docker compose up app` does not run it.
+  - _Refusing a login that is a member of a role, instead of revoking the membership:_ the logins are dedicated to the server,
+    and the command already revokes everything before it grants, so it revokes memberships, other tags and permissions on
+    other virtual hosts too, and default privileges that name the login. It refuses only what does not belong to the login and may be needed by others: a privilege of
+    `PUBLIC`, also a default one, the ownership of an object, a `SECURITY DEFINER` function. Then it changes nothing and names
+    the reason. The default right of everyone to run new functions is not refused: PostgreSQL gives it without any entry, and a
+    function runs with the rights of its caller unless it is `SECURITY DEFINER`, which the check sees once it exists.
+  - _Relying on role defaults such as `default_transaction_read_only`:_ a session can switch them off. Grants cannot be
+    changed by the login they limit. The defaults are set too, and the server opens `READ ONLY` transactions with its own
+    timeout, but only the grants count.
+  - _The RabbitMQ tag `monitoring`:_ it sees all connections and channels. `management` with empty permissions is enough for
+    the queue numbers.
+  - _A tool that runs any `SELECT`:_ it cannot be bounded or tested, it lets the agent do money math outside the scoring rules,
+    and it reads every column that is added later.
+  - _Exposing logs:_ they hold what the tools lack (duplicates, `out_of_window`, reasons for dead letters), but there is no log
+    store here, and raw event text is untrusted input. The agent names them as evidence for an engineer to get.
+- **Consequences:**
+  - `inspect_bet` has three stored states and `not_found`, not the four cases the issue asks for. A rollback that came first
+    and was completed later is stored exactly like a bet that was settled and then rolled back (entry 9), so it is reported as
+    `rolled_back`. Telling them apart would need a new column, which changes how bets are written.
+  - `not_found` proves nothing: a bet outside the window is acknowledged and not stored (entry 5).
+  - Queue numbers are the current counters of the broker, a few seconds old, without history. A missing number is `null`,
+    not 0.
+  - Answers are bounded: at most 100 rows in every list and 64 KiB for the complete tool result as JSON, with
+    `truncated: true`, and a statement timeout. The result holds the data as text and as structured content, for clients
+    that read only one of them, so the data itself gets less than half of the limit. A single
+    stored value that is too long gives the error `response_too_large`, not a larger answer. An error is a fixed code without
+    the message of the database.
+  - A queue answer must name the queue that was asked for. Anything else is `unexpected_response`, not a queue without
+    numbers.
+  - The login reads an explicit list of tables. A new table is not readable until it is added and the grant runs again.
+  - PostgreSQL gives everyone `TEMPORARY` on a database, so a new login has it through `PUBLIC`. Revoking it changes other
+    applications of the same database, so the grant command does it only with `--harden-public-privileges`, together with
+    `CREATE` on the schema. Without the flag it changes nothing for `PUBLIC`, fails, is rolled back and says what to do. The
+    compose service, the test setup and the demo pass the flag: their database serves nothing else.
+  - The grant command compares the hosts and effective ports of its admin and reader URLs before it changes anything, and
+    refuses a difference unless `--allow-different-endpoints` is given. Equal URLs are not proof either, so it always proves
+    the result with the reader URLs: it connects with `MCP_DATABASE_URL`, compares the system identifier of the cluster and
+    the database name with those of the admin connection, and runs the check of the server there; it asks RabbitMQ who the
+    user is with `MCP_RABBITMQ_MANAGEMENT_URL` and compares the cluster name with the one of the admin URL. For the broker
+    this is a check and not a proof: two brokers with the same cluster name pass, and the monitoring user gets no wider
+    permissions for a stronger one. With different endpoints the operator confirms that they are one cluster. The grant is one transaction and is rolled back when it fails. The proof
+    runs after the commit, because an uncommitted login cannot connect; if it fails, the command fails without a success
+    message and the login stays where it was made, able to read only. The broker has no transaction: its user is set up
+    after PostgreSQL, step by step, so a failure in between leaves the PostgreSQL login made and the broker user partly
+    changed. The command is idempotent, and running it again is the repair.
+  - The server starts without a configuration and reads `.env.mcp` at every tool call. A client shows only "Connection
+    closed" for a server that exits, and the client is often started before the file exists. Until `MCP_DATABASE_URL` is set
+    the database tools answer `not_configured`; a value that cannot be used gives `invalid_configuration`, with the name of
+    the variable on stderr only. A variable that the client sets wins over the file. Reading at every call, not only while
+    unconfigured, is the simpler rule: the settings in use are always those of the file as it is now. A connection is
+    replaced when its own settings change, and the new one must pass the read-only check before any query.
+  - A login that can write no longer ends the process. It is refused at every call with `database_login_not_read_only`, so
+    a corrected file is picked up. The only statement that runs with such a login is the check itself, which reads the
+    catalogs; no query of a tool does.
+  - Transport security is up to the deployment. The server sends the credentials as the URLs say, like the app does with
+    `DATABASE_URL` and `RABBITMQ_URL`: plain HTTP to the management API is fine inside the compose network and not across
+    hosts. Outside a local stack, use an `https://` management URL and TLS to PostgreSQL.
+  - The password is part of a `CREATE ROLE` or `ALTER ROLE` statement, so a server
+    that logs statements records it. A login that can only read can still call built-in functions that change no application data, such as `lo_creat`.
+  - The limit of the checks: they cover the ways to write that are known here, in the current database, at the time of the
+    grant and of the first query after each server start or change of the settings. An administrator can add a new one
+    afterwards, and it is found only at the next start.
+    Other databases of the cluster are not checked: `PUBLIC` can connect to them unless that is revoked there.
+  - A `tombstone` is a rollback stored without settlement details, not proof that no settlement arrived: one outside the
+    window or a rejected one leaves it unchanged (entries 5, 9). `points`, the fractional remainder and `rank` of
+    `explain_player_score` describe the projection, also when it disagrees with the bets.
+  - The agent's tool list and the hook that limits its `Read` are guardrails of Claude Code. The hook also allows
+    `SubagentHandback`, with which a subagent returns its report; without it the investigation ends without an answer. Another MCP client has neither
+    and still cannot write.
+- **Source:** engineer for the goal, the four tools and the read-only rule. Agent proposal for the technical choices and for
+  the three bet states.
 
 ### How the workflow developed
 

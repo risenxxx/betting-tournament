@@ -29,6 +29,21 @@ services:
     depends_on:
       postgres: { condition: service_healthy }
 
+  # Creates the read-only logins of the diagnostic MCP server, see `pnpm mcp`. Safe to run again. The app does not
+  # need it. This database serves only the tournament, so what PostgreSQL gives everyone is revoked too.
+  grant-readonly:
+    <<: *app
+    command: ['node', 'dist/cli/grant-readonly.js', '--harden-public-privileges']
+    environment:
+      DATABASE_URL: postgres://tournament:tournament@postgres:5432/tournament
+      RABBITMQ_MANAGEMENT_URL: http://tournament:tournament@rabbitmq:15672
+      # Development logins, the same as in .env.mcp.example.
+      MCP_DATABASE_URL: postgres://tournament_mcp:tournament_mcp@postgres:5432/tournament
+      MCP_RABBITMQ_MANAGEMENT_URL: http://tournament_mcp:tournament_mcp@rabbitmq:15672
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      rabbitmq: { condition: service_healthy }
+
   postgres:
     image: postgres:19.0-alpine3.25
     environment:

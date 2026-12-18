@@ -60,12 +60,23 @@ export interface TimeLimits {
   statement_timeout: number;
 }
 
-/** The app passes limits. Migrations and reconciliation pass none, because they may take long. */
-export function createDb(connectionString: string, limits?: TimeLimits): Db {
+/** The tables of the application, without those of the migration tool. A read-only login may read exactly these. */
+export const APPLICATION_TABLES = [
+  'bets',
+  'player_scores',
+  'tournament',
+  'tournament_rates',
+] as const satisfies readonly (keyof Database)[];
+
+/**
+ * The app passes limits. Migrations and reconciliation pass none, because they may take long. `poolSize` is the
+ * largest number of connections.
+ */
+export function createDb(connectionString: string, limits?: TimeLimits, poolSize = 20): Db {
   const url = new URL(connectionString);
   // `pg` prefers parameters of the URL to its options, so they could switch the validated limits off.
   for (const name of Object.keys(limits ?? {})) url.searchParams.delete(name);
-  const pool = new Pool({ connectionString: url.href, max: 20, connectionTimeoutMillis: 5_000, ...limits });
+  const pool = new Pool({ connectionString: url.href, max: poolSize, connectionTimeoutMillis: 5_000, ...limits });
   // Without a listener, a connection dropped while idle would crash the process.
   pool.on('error', console.error);
   return new Kysely<Database>({ dialect: new PostgresDialect({ pool }) });
