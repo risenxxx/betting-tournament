@@ -2,6 +2,7 @@ import { sql } from 'kysely';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { Env } from '../src/config.ts';
 import { BetRollback, BetSettled, RejectedEventError } from '../src/events.ts';
+import { describeMismatches, explainPlayerScore, inspectBet, tournamentWindow } from '../src/scoring/diagnostics.ts';
 import { findMismatches, rebuildScores } from '../src/scoring/reconcile.ts';
 import type { Db } from '../src/db/database.ts';
 import { ScoringService } from '../src/scoring/scoring.service.ts';
@@ -602,6 +603,399 @@ describe('reconciliation', () => {
     expect(found).toEqual(Array.from({ length: 10 }, () => []));
     expect(await bet(db, 'moved-19')).toMatchObject({ rolled_back_at: new Date(at(79)) });
     await expectScore('200', at(19));
+  });
+});
+
+/** Wrong total, wrong time, missing row and extra row, next to a consistent player. */
+async function breakProjection() {
+  for (const playerId of ['wrong-total', 'wrong-time', 'missing', 'fine']) {
+    await scoring.settle(settled({ betId: playerId, playerId, currency: 'EUR', winAmount: '0.5' }));
+  }
+  await db.updateTable('player_scores').set({ total_usd: '11.5' }).where('player_id', '=', 'wrong-total').execute();
+  await db
+    .updateTable('player_scores')
+    .set({ last_changed_at: sql`last_changed_at + interval '1 microsecond'` })
+    .where('player_id', '=', 'wrong-time')
+    .execute();
+  await db.deleteFrom('player_scores').where('player_id', '=', 'missing').execute();
+  await db
+    .insertInto('player_scores')
+    .values({ player_id: 'extra', total_usd: '1.50', last_changed_at: at(7) })
+    .execute();
+}
+
+describe('reconciliation of a part', () => {
+  beforeEach(breakProjection);
+  const players = async (options: Parameters<typeof findMismatches>[1]) =>
+    (await findMismatches(db, options)).map((row) => row.player_id);
+
+  it('checks one player on both sides and ignores the others', async () => {
+    expect(await findMismatches(db, { playerId: 'wrong-total' })).toEqual([
+      {
+        player_id: 'wrong-total',
+        expected_usd: '0.540',
+        actual_usd: '11.5',
+        expected_changed_at: new Date(at(0)),
+        actual_changed_at: new Date(at(0)),
+      },
+    ]);
+    expect(await players({ playerId: 'missing' })).toEqual(['missing']);
+    expect(await players({ playerId: 'extra' })).toEqual(['extra']);
+    expect(await players({ playerId: 'wrong-time' })).toEqual(['wrong-time']);
+    expect(await players({ playerId: 'fine' })).toEqual([]);
+  });
+
+  it('treats a player with nothing on both sides as consistent', async () => {
+    await scoring.settle(settled({ betId: 'lost', playerId: 'loser', winAmount: '0' }));
+    expect(await players({ playerId: 'loser' })).toEqual([]);
+    expect(await players({ playerId: 'nobody' })).toEqual([]);
+  });
+
+  it('returns the first rows by player id up to the limit', async () => {
+    expect(await players({})).toEqual(['extra', 'missing', 'wrong-time', 'wrong-total']);
+    expect(await players({ limit: 3 })).toEqual(['extra', 'missing', 'wrong-time']);
+    expect(await players({ limit: 1 })).toEqual(['extra']);
+    expect(await players({ limit: 1, playerId: 'missing' })).toEqual(['missing']);
+  });
+});
+
+describe('diagnostics', () => {
+  describe('of the projection', () => {
+    beforeEach(breakProjection);
+
+    it('names the kind of every difference with exact values', async () => {
+      expect(await describeMismatches(db, { limit: 10 })).toEqual({
+        mismatchCount: 4,
+        mismatches: [
+          {
+            playerId: 'extra',
+            expectedUsd: null,
+            actualUsd: '1.5',
+            expectedChangedAt: null,
+            actualChangedAt: '2026-01-10T00:00:07.000000Z',
+            kind: 'unexpected_row',
+          },
+          {
+            playerId: 'missing',
+            expectedUsd: '0.54',
+            actualUsd: null,
+            expectedChangedAt: '2026-01-10T00:00:00.000000Z',
+            actualChangedAt: null,
+            kind: 'missing_row',
+          },
+          {
+            playerId: 'wrong-time',
+            expectedUsd: '0.54',
+            actualUsd: '0.54',
+            expectedChangedAt: '2026-01-10T00:00:00.000000Z',
+            actualChangedAt: '2026-01-10T00:00:00.000001Z',
+            kind: 'timestamp_differs',
+          },
+          {
+            playerId: 'wrong-total',
+            expectedUsd: '0.54',
+            actualUsd: '11.5',
+            expectedChangedAt: '2026-01-10T00:00:00.000000Z',
+            actualChangedAt: '2026-01-10T00:00:00.000000Z',
+            kind: 'total_differs',
+          },
+        ],
+      });
+    });
+
+    it('reports a different total as such when the time differs too', async () => {
+      await db.updateTable('player_scores').set({ total_usd: '2' }).where('player_id', '=', 'wrong-time').execute();
+      const { mismatches } = await describeMismatches(db, { playerId: 'wrong-time', limit: 10 });
+      expect(mismatches.map((row) => row.kind)).toEqual(['total_differs']);
+    });
+
+    it('counts all differences and lists the first ones by player id', async () => {
+      const { mismatchCount, mismatches } = await describeMismatches(db, { limit: 2 });
+      expect(mismatchCount).toBe(4);
+      expect(mismatches.map((row) => row.playerId)).toEqual(['extra', 'missing']);
+    });
+
+    it('checks one player only', async () => {
+      const one = await describeMismatches(db, { playerId: 'missing', limit: 10 });
+      expect(one.mismatchCount).toBe(1);
+      expect(one.mismatches.map((row) => row.playerId)).toEqual(['missing']);
+      expect(await describeMismatches(db, { playerId: 'fine', limit: 10 })).toEqual({
+        mismatchCount: 0,
+        mismatches: [],
+      });
+    });
+  });
+
+  describe('of a bet', () => {
+    const winAmount = '20.123456789012345678';
+    const details = {
+      betId: 'bet-1',
+      playerId: 'alice',
+      currency: 'EUR',
+      stake: '5.5',
+      winAmount,
+      rateApplied: '1.08',
+      winUsd: '21.73333333213333333224',
+      settledAt: '2026-01-10T00:00:00.000000Z',
+      storedAt: expect.stringMatching(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/),
+    };
+    const settle = () => scoring.settle(settled({ currency: 'EUR', stake: '5.50', winAmount }));
+
+    it('finds nothing for an unknown bet', async () => {
+      await settle();
+      expect(await inspectBet(db, 'bet-2')).toBeUndefined();
+    });
+
+    it('shows a settled winning bet with its exact contribution', async () => {
+      await settle();
+      await scoring.settle(settled({ betId: 'other', winAmount: '3' }));
+      expect(await inspectBet(db, 'bet-1')).toEqual({
+        ...details,
+        state: 'settled',
+        rolledBackAt: null,
+        contributionUsd: '21.73333333213333333224',
+        contributionReason: 'active_win',
+      });
+    });
+
+    it('shows a lost bet, which adds nothing', async () => {
+      await scoring.settle(settled({ winAmount: '0' }));
+      expect(await inspectBet(db, 'bet-1')).toMatchObject({
+        state: 'settled',
+        winAmount: '0',
+        winUsd: '0',
+        contributionUsd: '0',
+        contributionReason: 'lost_bet',
+      });
+    });
+
+    it('shows a tombstone without details', async () => {
+      await scoring.rollback(rollback());
+      expect(await inspectBet(db, 'bet-1')).toEqual({
+        betId: 'bet-1',
+        state: 'tombstone',
+        playerId: null,
+        currency: null,
+        stake: null,
+        winAmount: null,
+        rateApplied: null,
+        winUsd: null,
+        settledAt: null,
+        rolledBackAt: '2026-01-10T00:01:00.000000Z',
+        storedAt: details.storedAt,
+        contributionUsd: '0',
+        contributionReason: 'tombstone',
+      });
+    });
+
+    it('shows the same rolled back bet whether the rollback came last or first', async () => {
+      const rolledBack = {
+        ...details,
+        state: 'rolled_back',
+        rolledBackAt: '2026-01-10T00:01:00.000000Z',
+        contributionUsd: '0',
+        contributionReason: 'rolled_back',
+      };
+      await settle();
+      await scoring.rollback(rollback());
+      expect(await inspectBet(db, 'bet-1')).toEqual(rolledBack);
+
+      await truncate(db);
+      await scoring.rollback(rollback());
+      await settle();
+      expect(await inspectBet(db, 'bet-1')).toEqual(rolledBack);
+    });
+
+    it('keeps the microseconds and ignores the time zone of the session', async () => {
+      await settle();
+      await sql`UPDATE bets SET settled_at = settled_at + interval '1 microsecond'`.execute(db);
+      const elsewhere = connect();
+      try {
+        const inTokyo = await elsewhere.connection().execute(async (session) => {
+          await sql`SET TIME ZONE 'Asia/Tokyo'`.execute(session);
+          return inspectBet(session, 'bet-1');
+        });
+        expect(inTokyo?.settledAt).toBe('2026-01-10T00:00:00.000001Z');
+      } finally {
+        await elsewhere.destroy();
+      }
+    });
+  });
+
+  describe('of the tournament window', () => {
+    const forget = () => db.deleteFrom('tournament').execute();
+    beforeEach(forget);
+    afterAll(forget);
+
+    it('is unknown before the first start and exact after it', async () => {
+      expect(await tournamentWindow(db)).toBeNull();
+      await claimDatabase(db, config);
+      expect(await tournamentWindow(db)).toEqual({
+        startsAt: '2026-01-01T00:00:00.000000Z',
+        endsAt: '2026-02-01T00:00:00.000000Z',
+      });
+    });
+  });
+
+  describe('of a score', () => {
+    const empty = {
+      projectedTotalUsd: null,
+      projectedChangedAt: null,
+      expectedTotalUsd: null,
+      expectedChangedAt: null,
+      consistent: true,
+      points: '0',
+      fractionalRemainderUsd: '0',
+      byCurrency: [],
+      activeWinCount: 0,
+      rolledBackCount: 0,
+      lostBetCount: 0,
+      activeWins: [],
+      rolledBack: [],
+    };
+    const line = (
+      betId: string,
+      currency: string,
+      winAmount: string,
+      rateApplied: string,
+      winUsd: string,
+      s: number,
+    ) => ({
+      betId,
+      currency,
+      winAmount,
+      rateApplied,
+      winUsd,
+      settledAt: new Date(at(s)).toISOString().replace('Z', '000Z'),
+    });
+
+    async function play() {
+      await scoring.settle(settled({ betId: 'usd-1', winAmount: '10.5', settledAt: at(1) }));
+      await scoring.settle(settled({ betId: 'eur-1', currency: 'EUR', winAmount: '20', settledAt: at(2) }));
+      await scoring.settle(settled({ betId: 'eur-2', currency: 'EUR', winAmount: '0.25', settledAt: at(3) }));
+      await scoring.settle(settled({ betId: 'jpy-1', currency: 'JPY', winAmount: '100', settledAt: at(3) }));
+      await scoring.settle(settled({ betId: 'lost-1', winAmount: '0', settledAt: at(4) }));
+      await scoring.settle(settled({ betId: 'lost-2', currency: 'EUR', winAmount: '0', settledAt: at(4) }));
+      await scoring.settle(settled({ betId: 'undone-1', currency: 'EUR', winAmount: '7', settledAt: at(5) }));
+      await scoring.settle(settled({ betId: 'undone-2', winAmount: '9', settledAt: at(6) }));
+      await scoring.settle(settled({ betId: 'undone-lost', winAmount: '0', settledAt: at(6) }));
+      await scoring.rollback(rollback({ betId: 'undone-1', rolledBackAt: at(70) }));
+      await scoring.rollback(rollback({ betId: 'undone-2', rolledBackAt: at(80) }));
+      await scoring.rollback(rollback({ betId: 'undone-lost', rolledBackAt: at(60) }));
+      await scoring.rollback(rollback({ betId: 'tombstone' }));
+      // Another player, who must not appear anywhere.
+      await scoring.settle(settled({ betId: 'bob-1', playerId: 'bob', currency: 'JPY', winAmount: '5000' }));
+      await scoring.settle(settled({ betId: 'bob-2', playerId: 'bob', winAmount: '0' }));
+      await scoring.settle(settled({ betId: 'bob-3', playerId: 'bob' }));
+      await scoring.rollback(rollback({ betId: 'bob-3' }));
+    }
+
+    it('is empty and consistent for a player without bets', async () => {
+      await play();
+      expect(await explainPlayerScore(db, 'nobody', 10)).toEqual(empty);
+    });
+
+    it('counts lost and rolled back bets without a score', async () => {
+      await scoring.settle(settled({ betId: 'lost', winAmount: '0' }));
+      await scoring.settle(settled({ betId: 'undone', winAmount: '3' }));
+      await scoring.rollback(rollback({ betId: 'undone' }));
+      expect(await explainPlayerScore(db, 'alice', 10)).toEqual({
+        ...empty,
+        rolledBackCount: 1,
+        lostBetCount: 1,
+        rolledBack: [{ ...line('undone', 'USD', '3', '1', '3', 0), rolledBackAt: '2026-01-10T00:01:00.000000Z' }],
+      });
+    });
+
+    it('breaks an exact total down by currency and bet', async () => {
+      await play();
+      expect(await explainPlayerScore(db, 'alice', 10)).toEqual({
+        projectedTotalUsd: '33.04',
+        projectedChangedAt: '2026-01-10T00:00:03.000000Z',
+        expectedTotalUsd: '33.04',
+        expectedChangedAt: '2026-01-10T00:00:03.000000Z',
+        consistent: true,
+        points: '33',
+        fractionalRemainderUsd: '0.04',
+        byCurrency: [
+          { currency: 'EUR', activeWinCount: 2, winAmount: '20.25', winUsd: '21.87' },
+          { currency: 'JPY', activeWinCount: 1, winAmount: '100', winUsd: '0.67' },
+          { currency: 'USD', activeWinCount: 1, winAmount: '10.5', winUsd: '10.5' },
+        ],
+        activeWinCount: 4,
+        rolledBackCount: 3,
+        lostBetCount: 2,
+        activeWins: [
+          line('eur-2', 'EUR', '0.25', '1.08', '0.27', 3),
+          line('jpy-1', 'JPY', '100', '0.0067', '0.67', 3),
+          line('eur-1', 'EUR', '20', '1.08', '21.6', 2),
+          line('usd-1', 'USD', '10.5', '1', '10.5', 1),
+        ],
+        rolledBack: [
+          { ...line('undone-2', 'USD', '9', '1', '9', 6), rolledBackAt: '2026-01-10T00:01:20.000000Z' },
+          { ...line('undone-1', 'EUR', '7', '1.08', '7.56', 5), rolledBackAt: '2026-01-10T00:01:10.000000Z' },
+          { ...line('undone-lost', 'USD', '0', '1', '0', 6), rolledBackAt: '2026-01-10T00:01:00.000000Z' },
+        ],
+      });
+    });
+
+    it('lists the latest bets up to the limit and keeps the counts exact', async () => {
+      await play();
+      // The earliest rollback time is kept, so this makes two equal ones.
+      await scoring.rollback(rollback({ betId: 'undone-2', rolledBackAt: at(70) }));
+      const explained = await explainPlayerScore(db, 'alice', 2);
+      expect(explained.activeWins.map((row) => row.betId)).toEqual(['eur-2', 'jpy-1']);
+      expect(explained.rolledBack.map((row) => row.betId)).toEqual(['undone-1', 'undone-2']);
+      expect(explained).toMatchObject({ activeWinCount: 4, rolledBackCount: 3, projectedTotalUsd: '33.04' });
+    });
+
+    it('keeps a total with 18 integer and 20 fractional digits', async () => {
+      await scoring.settle(settled({ currency: 'EUR', winAmount: '123456789012345678.123456789012345678' }));
+      expect(await explainPlayerScore(db, 'alice', 10)).toMatchObject({
+        projectedTotalUsd: '133333332133333332.37333333213333333224',
+        expectedTotalUsd: '133333332133333332.37333333213333333224',
+        points: '133333332133333332',
+        fractionalRemainderUsd: '0.37333333213333333224',
+      });
+    });
+
+    it('shows a projection that disagrees with the bets', async () => {
+      await play();
+      await db.updateTable('player_scores').set({ total_usd: '0.99' }).where('player_id', '=', 'alice').execute();
+      expect(await explainPlayerScore(db, 'alice', 10)).toMatchObject({
+        projectedTotalUsd: '0.99',
+        expectedTotalUsd: '33.04',
+        consistent: false,
+        points: '0',
+        fractionalRemainderUsd: '0.99',
+      });
+
+      await db.deleteFrom('player_scores').where('player_id', '=', 'alice').execute();
+      expect(await explainPlayerScore(db, 'alice', 10)).toMatchObject({
+        projectedTotalUsd: null,
+        projectedChangedAt: null,
+        expectedTotalUsd: '33.04',
+        expectedChangedAt: '2026-01-10T00:00:03.000000Z',
+        consistent: false,
+        points: '0',
+        fractionalRemainderUsd: '0',
+      });
+    });
+
+    it('shows a row without an active winning bet as inconsistent', async () => {
+      await db
+        .insertInto('player_scores')
+        .values({ player_id: 'alice', total_usd: '2.50', last_changed_at: at(1) })
+        .execute();
+      expect(await explainPlayerScore(db, 'alice', 10)).toEqual({
+        ...empty,
+        projectedTotalUsd: '2.5',
+        projectedChangedAt: '2026-01-10T00:00:01.000000Z',
+        consistent: false,
+        points: '2',
+        fractionalRemainderUsd: '0.5',
+      });
+    });
   });
 });
 
