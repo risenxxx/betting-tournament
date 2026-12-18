@@ -39,6 +39,27 @@ repeat the last command.
 This starts PostgreSQL and RabbitMQ, applies the migrations, starts the app on port 3000 and publishes a few events. The
 RabbitMQ UI is at http://localhost:15672 (`tournament` / `tournament`).
 
+To publish your own events, send `stake` and `winAmount` as decimal strings: `"winAmount": "20.50"`, not `"winAmount": 20.5`.
+A JSON number is dead-lettered. See [Monetary values](#monetary-values).
+
+The default tournament window is `1970-01-01T00:00:00Z` to `2100-01-01T00:00:00Z`: the start is included, the end is not. It is
+wide on purpose, so that the events of any other producer count, with past, current and near-future times in `settledAt`. A bet outside the window is
+acknowledged and ignored as `out_of_window`.
+
+The window is a setting of the deployment, `TOURNAMENT_START` and `TOURNAMENT_END`. The database keeps the window of its first
+start, so changing it needs a new database: see [Where the settings are](#where-the-settings-are) and
+[Starting the next tournament](#starting-the-next-tournament).
+
+Volumes of an older checkout hold the window `2026-12-01` to `2027-12-01`. The database refuses another one by design, so the
+app does not start:
+
+```
+This database belongs to the tournament 2026-12-01T00:00:00.000Z - 2027-12-01T00:00:00.000Z, but 1970-01-01T00:00:00.000Z - 2100-01-01T00:00:00.000Z is configured
+```
+
+If the volumes hold demo data only, delete them with `docker compose down --volumes` and start again. Otherwise keep the old
+dates in both `docker-compose.yml` and `.env`.
+
 ## Example messages
 
 Exchange `bets` (topic). The routing key is the event type.
@@ -50,8 +71,49 @@ Exchange `bets` (topic). The routing key is the event type.
 { "betId": "b1", "rolledBackAt": "2026-12-05T11:00:00Z" }
 ```
 
-**Amounts are decimal strings.** A JSON number such as `"winAmount": 20.5` is dead-lettered, because it may have lost precision
-before it got here.
+### Monetary values
+
+`stake` and `winAmount` must be decimal strings: digits, then optionally a point and more digits. At most 18 digits before the
+point and at most 18 after it. Nothing else is accepted, and nothing is converted.
+
+| Value                                     | Result   | Reason                                                            |
+| ----------------------------------------- | -------- | ----------------------------------------------------------------- |
+| `"10"`                                    | accepted | A whole amount                                                    |
+| `"10.50"`                                 | accepted | The same amount as `"10.5"`: trailing zeros do not matter         |
+| `"0"`                                     | accepted | Zero is valid                                                     |
+| `"123456789012345678.123456789012345678"` | accepted | The largest precision: 18 digits before the point and 18 after it |
+| `10`                                      | rejected | A JSON number, even a whole one                                   |
+| `20.5`                                    | rejected | A JSON number                                                     |
+| `"1e3"`                                   | rejected | An exponent is not a decimal                                      |
+| `"-1"`                                    | rejected | Amounts are not negative                                          |
+| `"010"`                                   | rejected | A leading zero                                                    |
+| `".5"`                                    | rejected | No digit before the point; write `"0.5"`                          |
+| `"1234567890123456789"`                   | rejected | 19 digits before the point                                        |
+| `"0.1234567890123456789"`                 | rejected | 19 digits after the point                                         |
+
+**Why not JSON numbers?** A JavaScript number is a binary float. It cannot hold every decimal exactly: `0.1 + 0.2` is
+`0.30000000000000004`, and whole numbers are exact only up to 2^53. A producer that calculated or serialised an amount as a
+number may have changed it already, and the service cannot see that: the changed value is a valid number too. A string arrives
+as it was written. [DECISIONS.md](DECISIONS.md), entry 30, has the alternatives.
+
+A rejected event goes to the dead-letter queue and changes no score. The `reason` in its log line names the field and what is
+expected:
+
+```text
+✖ must be a decimal string such as "20.50", not a JSON number
+  → at stake
+✖ must be a decimal string such as "20.50", not a JSON number
+  → at winAmount
+```
+
+The rates in `USD_RATES` follow the same rules, and a rate must be greater than 0.
+
+### Outcomes
+
+**Times are ISO 8601 with `Z` or an offset, with at most millisecond precision.** `2026-12-05T12:00:00.250+02:00` and
+`2026-12-05T10:00:00.250Z` are the same instant. A time with more precise digits, such as `10:00:00.000100Z`, is dead-lettered and
+never cut to milliseconds. Further digits that are all 0 lose nothing, so `.250000Z` is accepted as `.250Z`. The same holds for
+`TOURNAMENT_START` and `TOURNAMENT_END`: the app does not start with a more precise date.
 
 Every processed event produces one JSON log line with `event`, `betId`, `playerId` and `outcome`:
 
@@ -108,6 +170,8 @@ The assignment leaves these open. Reasons and alternatives are in [DECISIONS.md]
 - A rolled back bet counts as if it had never been placed, for points and for ties. `rolledBackAt` is stored for audit only; of
   several rollbacks of one bet, the earliest is kept.
 - A bet belongs to the tournament by its `settledAt`, however late it arrives.
+- Event times have millisecond precision. A more precise time is rejected, because cutting it could change a tie or hide a
+  different payload.
 - Players are ranked from 1 full point. Smaller wins still add up.
 - A rollback counts even after the end of the tournament. Results are never frozen.
 
@@ -168,7 +232,8 @@ new currency can be added at any time and is fixed from then on.
   server refuses a login that can, also through a role, and that the grant command takes such access away.
 - `guard.test.ts`: the hook that blocks force pushes by coding agents and limits what `tournament-investigator` can use.
 
-`scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API, and that the two logins of the MCP server
+`scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API. It also publishes one event as another
+producer would, through the HTTP API of RabbitMQ and with a `settledAt` of 2020, and checks that the two logins of the MCP server
 can read and cannot write. CI runs all of this, with a minimum mutation
 score of 95% for `src/scoring`.
 

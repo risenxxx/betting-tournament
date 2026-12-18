@@ -155,6 +155,50 @@ describe('dead-lettering', () => {
     expect(await harness.nextDeadLetter()).toMatchObject({ body, headers: { 'x-first-death-reason': 'rejected' } });
     expect(await bet(db)).toBeUndefined();
   });
+
+  // DECISIONS 30: amounts are decimal strings. A JSON number is not converted, not even one that looks exact.
+  it.each([
+    ['stake', { stake: 10 }, ['stake'], ['winAmount']],
+    ['winAmount', { winAmount: 20.5 }, ['winAmount'], ['stake']],
+    ['stake and winAmount', { stake: 10, winAmount: 20.5 }, ['stake', 'winAmount'], []],
+  ])(
+    'dead-letters a JSON number in %s, names the field and the expected form, and leaves the score alone',
+    async (_, amounts, named, notNamed) => {
+      await deliver('bet.settled', settled());
+      const body = { ...settled({ betId: 'bet-2' }), ...amounts };
+
+      const line = await deliver('bet.settled', body);
+
+      expect(line).toMatchObject({ event: 'bet.settled', betId: 'bet-2', playerId: 'alice', outcome: 'dead_lettered' });
+      for (const field of named) {
+        expect(line?.reason).toContain(`must be a decimal string such as "20.50", not a JSON number\n  → at ${field}`);
+      }
+      for (const field of notNamed) expect(line?.reason).not.toContain(field);
+      expect(await harness.nextDeadLetter()).toMatchObject({ body, headers: { 'x-first-death-reason': 'rejected' } });
+      expect(await bet(db, 'bet-2')).toBeUndefined();
+      expect(await scores(db)).toMatchObject([{ player_id: 'alice', total_usd: '10' }]);
+    },
+  );
+
+  // DECISIONS 31: digits below a millisecond are not cut off. Before, both events were applied
+  // with the time cut to .000.
+  it.each([
+    ['bet.settled', 'settledAt', { ...settled({ betId: 'precise' }), settledAt: '2026-01-10T00:00:00.000100Z' }],
+    ['bet.rollback', 'rolledBackAt', { betId: 'precise', rolledBackAt: '2026-01-10T01:01:00.0001+01:00' }],
+  ])('dead-letters a %s whose %s is more precise than a millisecond', async (type, field, body) => {
+    await deliver('bet.settled', settled());
+    const line = await deliver(type, body);
+    expect(line).toMatchObject({ event: type, betId: 'precise', outcome: 'dead_lettered' });
+    expect(line?.reason).toContain(field);
+    expect(line?.reason).toContain('at most millisecond precision');
+    expect(await harness.nextDeadLetter()).toMatchObject({
+      routingKey: type,
+      body,
+      headers: { 'x-first-death-reason': 'rejected' },
+    });
+    expect(await bet(db, 'precise')).toBeUndefined();
+    expect(await scores(db)).toEqual([{ player_id: 'alice', total_usd: '10', last_changed_at: new Date(at(0)) }]);
+  });
 });
 
 describe('infrastructure failures', () => {

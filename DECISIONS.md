@@ -36,7 +36,36 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
 - **Context:** one accepted bet can be worth 18 digits, but JavaScript clients read JSON numbers exactly only up to 2^53.
 - **Decision:** a decimal string in `top` and `me`: `"points": "21"`. `rank` stays a number.
 - **Alternatives:** a JSON number, which showed 9007199254740993 points as 9007199254740992; both forms side by side.
-- **Consequences:** clients must parse the string. Event amounts are strings for the same reason.
+- **Consequences:** clients must parse the string. Event amounts are strings too, see entry 30: whole numbers are
+  exact only up to 2^53, many decimal fractions are not exact at all, and precision that was lost before the service cannot be detected in it.
+- **Source:** engineer.
+
+### 30. Are event amounts strings or JSON numbers?
+
+- **Context:** the assignment names `stake` and `winAmount` but not their JSON types. A producer may well send
+  `"stake": 10, "winAmount": 20.5`. A JavaScript number cannot hold every decimal exactly: fractions such as 0.1 have no exact
+  binary form, and whole numbers are exact only up to 2^53. Amounts may have 18 digits on each side of the point.
+- **Decision:** decimal strings only, in events and in `USD_RATES`. A JSON number is never converted, not even one
+  that would survive the conversion, such as `10`: an event with one is dead-lettered, and the app does not start with one in
+  `USD_RATES`. The log `reason` names the field and the expected form:
+  `must be a decimal string such as "20.50", not a JSON number`, then `at stake`. The quick start and a table in README.md
+  state the format.
+- **Alternatives:**
+  - Accept numbers as `JSON.parse` returns them. `9007199254740993` becomes `9007199254740992`, and only about 17
+    significant digits survive, without any error.
+  - Accept number literals without loss, by reading their source text in a `JSON.parse` reviver (`context.source`, which the
+    Node.js version of this repository has, so no dependency is needed). After normalisation `10`, `10.0` and `"10"` would
+    give the same payload hash. Rejected for three reasons. It protects only the last step: a producer that calculated in
+    floats sends `0.30000000000000004`, and that would be scored as written, while a producer that has to write a string is
+    more likely to use a decimal type. There would be two wire forms to test and to document. And it changes the event
+    contract, which is a decision for a person.
+- **Consequences:** a producer that sends numbers has to change its serialisation, and until then all its events are in the
+  dead-letter queue. They are not lost, and the producer can send them again as strings. The service
+  cannot prove that a string was not calculated in floats either; it only does not add a loss of its own.
+- **What "no floats" means here:** `JSON.parse` does create a JavaScript number for a numeric literal. The schema rejects it
+  by its type, before the transaction. No arithmetic, rounding or comparison is done on it, it is not turned into a decimal
+  string, and it never reaches PostgreSQL. It is still written to the dead-letter queue as the producer sent it, because the
+  broker moves the original bytes. Accepted amounts are strings from the queue to `numeric` (entry 3).
 - **Source:** engineer.
 
 ## Scoring semantics
@@ -116,6 +145,22 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   checked.
 - **Source:** agent proposal.
 
+### 29. What is the default tournament window?
+
+- **Decision:** `docker-compose.yml` and `.env.example` set `TOURNAMENT_START=1970-01-01T00:00:00Z` and
+  `TOURNAMENT_END=2100-01-01T00:00:00Z`. The application itself has no default: both settings stay required, and the rules of
+  entries 5 and 22 are unchanged.
+- **Why:** the assignment names no dates. With the former default, December 2026 to December 2027, a valid event of a reviewer's
+  own producer with an earlier `settledAt` was acknowledged and ignored, and nothing but a log line showed it. The bundled producer
+  hid this, because it uses `TOURNAMENT_START` as the time of its events.
+- **Alternatives:** a default in the code, which would let a real deployment start without dates; a window around the current
+  date, which still ignores older events.
+- **Consequences:** the demo shows `out_of_window` only for times before 1970 or from 2100 on, unless a narrower window is set. A real tournament sets its own dates. Narrowing
+  or otherwise changing the window later needs a new database (entry 22), and so does a start on volumes that recorded the former
+  default. A test
+  compares the two files, and the compose smoke test publishes an event with a `settledAt` of 2020.
+- **Source:** engineer.
+
 ## Idempotency
 
 ### 6. How is an event counted exactly once?
@@ -134,8 +179,8 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   it.
 - **Alternatives:** ignoring it as a duplicate; overwriting. Either copy could be the wrong one, so a person has to decide.
 - **Consequences:** this is the one case where arrival order matters. The hash is taken after normalisation, so `"10.0"` and
-  `"10"`, or the same instant in another time zone, are equal. Timestamps have millisecond precision, and their year in UTC
-  must be 0001-9999.
+  `"10"`, or the same instant in another time zone, are equal. Timestamps have millisecond precision, and a more precise one is
+  rejected before it is hashed (entry 31). Their year in UTC must be 0001-9999.
 - **Source:** engineer.
 
 ## Concurrent updates
@@ -250,6 +295,36 @@ stopped counting. It is for audit only and does not affect points or ranks. A re
 one is `applied`, because it changes the stored bet. First processed wins was rejected, because the stored bet would depend on
 delivery order. Times that were stored before this rule stay, because earlier ones were not kept.
 
+### 31. How precise are event times?
+
+- **Context:** timestamps are normalised with a JavaScript date, which holds milliseconds. Until
+  [issue #18](https://github.com/risenxxx/betting-tournament/issues/18) any number of fraction digits was accepted and the digits
+  after the third were cut off without a trace. `.000100Z` and `.000900Z` both became `.000Z`: two different settlement times were
+  equal in the tie-break, two payloads that differed only there had one hash and the second was a `duplicate`, and the earliest
+  `rolledBackAt` could lose its order.
+- **Decision:** milliseconds are the supported precision of `settledAt` and `rolledBackAt`. A timestamp with a digit other than 0
+  after the third fraction digit is rejected: dead-lettered and logged with the reason, like every invalid event. Further digits
+  that are all 0 are accepted, because nothing is lost: `.123000Z` is `.123Z`, with the same normalised value and the same hash.
+  `TOURNAMENT_START` and `TOURNAMENT_END` use the same schema, so the app refuses to start with a more precise date.
+- **Why:** nothing in the assignment needs more than milliseconds, and one millisecond already decides a tie. Rejecting keeps
+  invariant 8: precision is never dropped silently, and a person sees the event in the dead-letter queue.
+- **Alternatives:**
+  - Rejecting every fraction longer than three digits. Simpler to describe, but it turns away producers that only pad with zeros
+    and lose nothing.
+  - Keeping microseconds from validation to comparison, which PostgreSQL can store. It needs an own time parser, because a
+    JavaScript date cannot hold them. Rows that are already stored stay cut to milliseconds, so a redelivery of an old event with
+    microseconds would get another hash and look like a conflict. Not worth it without a business need.
+  - Rounding instead of cutting. It still changes the time that the producer sent.
+- **Consequences:**
+  - Hashes of events with up to millisecond precision do not change, so their redeliveries stay duplicates.
+  - A producer that sends microseconds or nanoseconds is now dead-lettered instead of being cut silently. Common sources are
+    Python `isoformat()`, Java `Instant.toString()`, Go `RFC3339Nano` and the .NET `"O"` format. Such a producer has to cut or
+    round to milliseconds itself, and then the choice is visible on its side.
+  - A redelivery of an event that was stored before this rule with digits below a millisecond is dead-lettered too, where it was a
+    `duplicate` before. The stored row stays as it is, with the time cut to milliseconds, and the score does not change.
+  - Rejected events can be published again with a supported time after a person has decided which one is right.
+- **Source:** engineer.
+
 ### 13. How is the position calculated?
 
 - **Context:** the endpoint returns the top 100 and the position of one player.
@@ -328,7 +403,7 @@ person.
 
 | Question                                              | Current choice                                                  | Alternatives                                                                   |
 | ----------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| Are amounts strings or JSON numbers?                  | Strings only; numbers are dead-lettered                         | Accept numbers and take the risk of lost precision                             |
+| Are amounts strings or JSON numbers?                  | Strings only; numbers are dead-lettered                         | Accept numbers as floats, or read their literals without loss; see entry 30    |
 | Does a rollback count after the tournament has ended? | Yes, always                                                     | Freeze results at the end, or after a grace period, before prizes are paid     |
 | Can a rolled back bet be settled again?               | No: the same payload is a duplicate, a different one a conflict | A version number in the events                                                 |
 | Can the dates change during a tournament?             | No                                                              | Allow a later end, if ignored bets can be sent again                           |
