@@ -549,7 +549,9 @@ is switched off in `stryker.config.json`.
     refuses a difference unless `--allow-different-endpoints` is given. Equal URLs are not proof either, so it always proves
     the result with the reader URLs: it connects with `MCP_DATABASE_URL`, compares the system identifier of the cluster and
     the database name with those of the admin connection, and runs the check of the server there; it asks RabbitMQ who the
-    user is with `MCP_RABBITMQ_MANAGEMENT_URL`. The grant is one transaction and is rolled back when it fails. The proof
+    user is with `MCP_RABBITMQ_MANAGEMENT_URL` and compares the cluster name with the one of the admin URL. For the broker
+    this is a check and not a proof: two brokers with the same cluster name pass, and the monitoring user gets no wider
+    permissions for a stronger one. With different endpoints the operator confirms that they are one cluster. The grant is one transaction and is rolled back when it fails. The proof
     runs after the commit, because an uncommitted login cannot connect; if it fails, the command fails without a success
     message and the login stays where it was made, able to read only.
   - The server starts without a configuration and reads `.env.mcp` at every tool call. A client shows only "Connection

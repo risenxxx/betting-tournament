@@ -279,8 +279,13 @@ Before it changes anything, the command compares where the URLs point. `DATABASE
 host, port (5432 if none is given) and database, and the two management URLs the same host and port (80 or 443 if none is
 given); otherwise it stops and names both endpoints. After the login is made, the command connects with `MCP_DATABASE_URL`
 itself, checks that this is the server and database where it made the login, and runs the read-only check of the server there.
-For RabbitMQ it asks `/api/whoami` and `/api/vhosts` with `MCP_RABBITMQ_MANAGEMENT_URL` itself. It prints success only after
-that, so never for a server that the diagnostic server will not use. If this proof fails, the login that was made stays where
+It prints success for PostgreSQL only after that, so never for a database that the diagnostic server will not use.
+
+For RabbitMQ the guarantee is weaker. With `MCP_RABBITMQ_MANAGEMENT_URL` itself the command asks `/api/whoami` and
+`/api/vhosts`, and compares the cluster name from `/api/overview` with the one that the admin URL gives. This catches a broker
+with another cluster name. It does not catch two separate brokers that carry the same cluster name and the same monitoring
+user, and the user gets no further permissions to find out more. With `--allow-different-endpoints` it is therefore up to you
+to confirm that both management URLs belong to the same cluster. If this proof fails, the login that was made stays where
 it is; it can only read.
 
 | Flag                          | Meaning                                                                                                                                                                                                                                                                                                                                                                                          |
