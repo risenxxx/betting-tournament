@@ -2,7 +2,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { sql } from 'kysely';
 import { execFile, spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -258,6 +258,8 @@ describe('the configuration', () => {
     ['another kind of URL', { MCP_DATABASE_URL: 'mysql://reader:hunter2-secret@127.0.0.1/tournament' }],
     ['text that is no URL', { MCP_DATABASE_URL: 'reader:hunter2-secret@127.0.0.1' }],
     ['a URL without a login', { MCP_DATABASE_URL: 'postgres://127.0.0.1/hunter2-secret' }],
+    ['a password that cannot be decoded', { MCP_DATABASE_URL: 'postgres://reader:hunter2-secret%@127.0.0.1/db' }],
+    ['a login that cannot be decoded', { MCP_DATABASE_URL: 'postgres://reader%zz:hunter2-secret@127.0.0.1/db' }],
     [
       'a time limit that is no number',
       { MCP_DATABASE_URL: mcpDatabaseUrl, MCP_STATEMENT_TIMEOUT_MS: 'hunter2-secret' },
@@ -274,16 +276,47 @@ describe('the configuration', () => {
     expect(await codes(started)).toEqual(['ok', 'ok', 'ok']);
   });
 
-  it('with a management URL that is not valid keeps the database tools working', async () => {
-    write({ MCP_DATABASE_URL: mcpDatabaseUrl, MCP_RABBITMQ_MANAGEMENT_URL: 'amqp://user:hunter2-secret@127.0.0.1' });
-    const started = await startServer(bare, directory);
-    const health = await call('get_queue_health', {}, started);
-    expect(health).toMatchObject({ status: 'unavailable', reason: 'invalid_configuration', main: null });
-    expect(JSON.stringify(health)).not.toContain('hunter2');
-    expect(started.stderr()).toContain('MCP_RABBITMQ_MANAGEMENT_URL');
-    expect(started.stderr()).not.toContain('hunter2-secret');
-    expect(await codes(started)).toEqual(['ok', 'ok', 'ok']);
+  it('that is a directory leaves a service to the client if the client names its URL', async () => {
+    mkdirSync(join(directory, '.env.mcp'));
+    const complete = await startServer(environment, directory);
+    expect(await codes(complete)).toEqual(['ok', 'ok', 'ok']);
+    expect(await call('get_queue_health', {}, complete)).toMatchObject({ status: 'ok' });
+    expect(complete.stderr()).toContain('.env.mcp cannot be read');
+
+    // The file could have named the broker, and what it says is unknown.
+    const half = await startServer({ ...bare, MCP_DATABASE_URL: mcpDatabaseUrl }, directory);
+    expect(await codes(half)).toEqual(['ok', 'ok', 'ok']);
+    expect(await call('get_queue_health', {}, half)).toMatchObject({ reason: 'invalid_configuration' });
+    const none = await startServer(bare, directory);
+    expect(await codes(none)).toEqual([invalid, invalid, invalid]);
   });
+
+  it('with a login that owns an enumerated type is refused by the server, not only by the grant', async () => {
+    await sql`CREATE TYPE mcp_side_kind AS ENUM ('a')`.execute(admin);
+    try {
+      await sql`ALTER TYPE mcp_side_kind OWNER TO mcp_reader`.execute(admin);
+      write({ MCP_DATABASE_URL: mcpDatabaseUrl });
+      const started = await startServer(bare, directory);
+      expect(await codes(started)).toEqual([refused, refused, refused]);
+      expect(started.stderr()).toContain('it owns the type public.mcp_side_kind');
+    } finally {
+      await sql`DROP TYPE mcp_side_kind`.execute(admin);
+    }
+  });
+
+  it.each(['amqp://user:hunter2-secret@127.0.0.1', 'http://user:hunter2-secret%@127.0.0.1'])(
+    'with the management URL %s, which is not valid, keeps the database tools working',
+    async (url) => {
+      write({ MCP_DATABASE_URL: mcpDatabaseUrl, MCP_RABBITMQ_MANAGEMENT_URL: url });
+      const started = await startServer(bare, directory);
+      const health = await call('get_queue_health', {}, started);
+      expect(health).toMatchObject({ status: 'unavailable', reason: 'invalid_configuration', main: null });
+      expect(JSON.stringify(health)).not.toContain('hunter2');
+      expect(started.stderr()).toContain('MCP_RABBITMQ_MANAGEMENT_URL');
+      expect(started.stderr()).not.toContain('hunter2-secret');
+      expect(await codes(started)).toEqual(['ok', 'ok', 'ok']);
+    },
+  );
 });
 
 describe('inspect_bet', () => {
@@ -1125,41 +1158,53 @@ describe('start', () => {
       expect(database.stderr).not.toMatch(secrets);
       expect({ status: database.status, stdout: database.stdout }).toEqual({ status: 1, stdout: '' });
 
-      // A broker that knows the user by another description than the one that was just made.
-      const impostor = createHttpServer((request, response) => {
-        const answer = request.url === '/api/whoami' ? { name: 'mcp_other', tags: ['administrator'] } : [{ name: '/' }];
-        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
-      });
-      await new Promise((resolve) => impostor.listen(0, '127.0.0.1', () => resolve(undefined)));
-      const address = impostor.address();
-      if (address === null || typeof address === 'string') throw new Error('no port');
-      try {
-        const broker = await new Promise<{ status: number; stdout: string; stderr: string }>((resolve) =>
-          // Asynchronous, because the impostor answers from this process.
-          execFile(
-            'node',
-            ['src/cli/grant-readonly.ts', '--allow-different-endpoints'],
-            {
-              env: {
-                PATH: environment.PATH,
-                DATABASE_URL: config.DATABASE_URL,
-                MCP_DATABASE_URL: otherReader,
-                RABBITMQ_MANAGEMENT_URL: inject('rabbitmqManagementUrl'),
-                MCP_RABBITMQ_MANAGEMENT_URL: `http://mcp_other:other-secret@127.0.0.1:${address.port}`,
-              },
-              encoding: 'utf8',
-            },
-            (error, stdout, stderr) => resolve({ status: error ? 1 : 0, stdout, stderr }),
-          ),
-        );
-        expect(broker.stderr).toContain(
+      // A broker that knows the user by another description than the one that was just made, and one that knows it
+      // by the same description and is another broker.
+      for (const [tag, refusal] of [
+        [
+          'administrator',
           'does not show it as a reader of queue numbers: user_not_read_only. Do both point to the same broker?',
-        );
-        expect(broker.stderr).not.toMatch(secrets);
-        expect(broker.status).toBe(1);
-        expect(broker.stdout).not.toContain('RabbitMQ');
-      } finally {
-        await new Promise((resolve) => impostor.close(resolve));
+        ],
+        ['management', 'reaches the RabbitMQ cluster "rabbit@elsewhere", and RABBITMQ_MANAGEMENT_URL'],
+      ] as const) {
+        const impostor = createHttpServer((request, response) => {
+          const answer =
+            request.url === '/api/whoami'
+              ? { name: 'mcp_other', tags: [tag] }
+              : request.url === '/api/overview'
+                ? { cluster_name: 'rabbit@elsewhere' }
+                : [{ name: '/' }];
+          response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
+        });
+        await new Promise((resolve) => impostor.listen(0, '127.0.0.1', () => resolve(undefined)));
+        const address = impostor.address();
+        if (address === null || typeof address === 'string') throw new Error('no port');
+        try {
+          const broker = await new Promise<{ status: number; stdout: string; stderr: string }>((resolve) =>
+            // Asynchronous, because the impostor answers from this process.
+            execFile(
+              'node',
+              ['src/cli/grant-readonly.ts', '--allow-different-endpoints'],
+              {
+                env: {
+                  PATH: environment.PATH,
+                  DATABASE_URL: config.DATABASE_URL,
+                  MCP_DATABASE_URL: otherReader,
+                  RABBITMQ_MANAGEMENT_URL: inject('rabbitmqManagementUrl'),
+                  MCP_RABBITMQ_MANAGEMENT_URL: `http://mcp_other:other-secret@127.0.0.1:${address.port}`,
+                },
+                encoding: 'utf8',
+              },
+              (error, stdout, stderr) => resolve({ status: error ? 1 : 0, stdout, stderr }),
+            ),
+          );
+          expect(broker.stderr).toContain(refusal);
+          expect(broker.stderr).not.toMatch(secrets);
+          expect(broker.status).toBe(1);
+          expect(broker.stdout).not.toContain('RabbitMQ');
+        } finally {
+          await new Promise((resolve) => impostor.close(resolve));
+        }
       }
     });
   });

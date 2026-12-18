@@ -283,10 +283,10 @@ For RabbitMQ it asks `/api/whoami` and `/api/vhosts` with `MCP_RABBITMQ_MANAGEME
 that, so never for a server that the diagnostic server will not use. If this proof fails, the login that was made stays where
 it is; it can only read.
 
-| Flag                          | Meaning                                                                                                                                                                                                                                    |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `--harden-public-privileges`  | Also revoke `TEMPORARY` on the database and `CREATE` on the schema from `PUBLIC`. Every login of the database that has them only through `PUBLIC` loses them, so grant them first to the roles that need them                              |
-| `--allow-different-endpoints` | Accept an admin URL and a reader URL with different hosts or ports, for two ways to the same server such as a proxy or another host name. The database name must still be the same, and the result is still proven through the reader URLs |
+| Flag                          | Meaning                                                                                                                                                                                                                                                                                                                                                                                          |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--harden-public-privileges`  | Also revoke `TEMPORARY` on the database and `CREATE` on the schema from `PUBLIC`. Every login of the database that has them only through `PUBLIC` loses them, so grant them first to the roles that need them                                                                                                                                                                                    |
+| `--allow-different-endpoints` | Accept an admin URL and a reader URL with different hosts or ports, for two ways to the same server such as a proxy or another host name. The database name must still be the same, and the result is still proven through the reader URLs: the same PostgreSQL cluster and database, and a broker with the same cluster name. Two brokers that carry the same cluster name cannot be told apart |
 
 PostgreSQL gives every login `TEMPORARY` on a new database. Without `--harden-public-privileges` the command changes nothing
 for `PUBLIC`: if `PUBLIC` has one of the two privileges, it fails, changes nothing and says so, because the login would have
@@ -412,8 +412,9 @@ claude --agent tournament-investigator
 ```
 
 If Claude Code was already running before `.env.mcp` existed, nothing has to be restarted: the server reads the file at the
-next tool call. A tool that answers `not_configured` means that the file is still missing in the directory where the server
-was started. `/mcp` shows the server and reconnects it if it does not run at all.
+next tool call. A tool that answers `not_configured` means that `MCP_DATABASE_URL`, or `MCP_RABBITMQ_MANAGEMENT_URL` for the
+queues, is not set: the file is missing, it is in another directory than the one where the server was started, or it leaves
+the variable out or empty. `/mcp` shows the server and reconnects it if it does not run at all.
 
 The script prints the prompt with the real bet id:
 

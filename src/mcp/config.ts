@@ -7,9 +7,23 @@ const emptyAsUnset = (value: unknown) => (value === '' ? undefined : value);
 /** PostgreSQL stores it in 32 bits, and 0 would switch the limit off. */
 const TimeoutMs = z.preprocess(emptyAsUnset, z.coerce.number().int().positive().max(2_147_483_647).default(5_000));
 
-const PostgresUrl = z.url({ protocol: /^postgres(ql)?$/ }).refine((value) => new URL(value).username !== '', {
-  message: 'must name the login',
-});
+/** A `%` that starts no escape passes `URL` and fails later, where the name and the password are decoded. */
+const decodableCredentials = (value: string) => {
+  const url = new URL(value);
+  try {
+    decodeURIComponent(url.username);
+    decodeURIComponent(url.password);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const UNDECODABLE = { message: 'must have a name and a password in valid percent-encoding' };
+
+const PostgresUrl = z
+  .url({ protocol: /^postgres(ql)?$/ })
+  .refine((value) => new URL(value).username !== '', { message: 'must name the login' })
+  .refine(decodableCredentials, UNDECODABLE);
 
 /** The login and the password are part of the URL, like in `MCP_DATABASE_URL`. */
 const ManagementUrl = z.preprocess(
@@ -17,6 +31,7 @@ const ManagementUrl = z.preprocess(
   z
     .url({ protocol: /^https?$/ })
     .refine((value) => new URL(value).username !== '', { message: 'must name the user' })
+    .refine(decodableCredentials, UNDECODABLE)
     .optional(),
 );
 

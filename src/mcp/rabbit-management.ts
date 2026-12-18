@@ -158,6 +158,16 @@ export async function ensureMonitoringOnly(api: ManagementApi): Promise<void> {
   checked.add(api);
 }
 
+const Overview = z.object({ cluster_name: z.string().min(1) });
+
+/**
+ * The name of the cluster, which every user of the management API can read. Two URLs that give different names reach
+ * different brokers. The same name is not a proof of the same broker: two installations can carry the same default.
+ */
+export async function clusterName(api: ManagementApi): Promise<string> {
+  return (await read(api, 'overview', Overview)).cluster_name;
+}
+
 const Permissions = z.array(
   z.object({ vhost: z.string(), configure: z.string(), write: z.string(), read: z.string() }),
 );

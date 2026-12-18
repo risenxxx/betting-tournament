@@ -5,6 +5,7 @@ import { createDb, type Db } from '../db/database.ts';
 import { findWriteAccess, grantReadOnly } from '../db/readonly-role.ts';
 import { endpoint, GrantEnv, splitCredentials } from '../mcp/config.ts';
 import {
+  clusterName,
   ensureMonitoringOnly,
   ensureMonitoringUser,
   managementApi,
@@ -102,7 +103,8 @@ console.log(
 
 if (broker) {
   const user = managementApi(broker.user, env.MCP_RABBITMQ_VHOST);
-  await ensureMonitoringUser(managementApi(broker.admin, env.MCP_RABBITMQ_VHOST), user);
+  const admin = managementApi(broker.admin, env.MCP_RABBITMQ_VHOST);
+  await ensureMonitoringUser(admin, user);
   // The same check as the diagnostic server runs, with its own URL.
   await ensureMonitoringOnly(user).catch((error: unknown) => {
     if (!(error instanceof ManagementError)) throw error;
@@ -112,6 +114,15 @@ if (broker) {
         `${error.reason}. Do both point to the same broker?`,
     );
   });
+  // A user of the same name and description can exist on another broker, so the brokers are compared too.
+  const [madeIn, usedIn] = await Promise.all([clusterName(admin), clusterName(user)]);
+  if (madeIn !== usedIn) {
+    throw new Error(
+      `MCP_RABBITMQ_MANAGEMENT_URL (${endpoint(broker.user)}) reaches the RabbitMQ cluster "${usedIn}", and ` +
+        `RABBITMQ_MANAGEMENT_URL (${endpoint(broker.admin)}), where the user "${user.username}" was made, the ` +
+        `cluster "${madeIn}". Nothing is known about the user that the diagnostic server would use.`,
+    );
+  }
   console.log(
     `RabbitMQ: the user "${user.username}" at ${endpoint(broker.user)} can read queue counters and nothing else`,
   );

@@ -24,7 +24,8 @@ type Values = Partial<Record<(typeof SETTING_NAMES)[number], string>>;
  * created or corrected after the start is used by the next tool call, without a restart of the client.
  *
  * A variable that the client set in the environment of the server wins over the file, and an empty one counts as
- * unset. Only the four `MCP_` names are read: the server must never pick up `DATABASE_URL` of the app.
+ * unset. If the file exists and cannot be read, a group whose URL the client set is used with the values of the
+ * client, and the other group is not valid: what the file would have said about it is unknown. Only the four `MCP_` names are read: the server must never pick up `DATABASE_URL` of the app.
  *
  * `report` gets what is wrong, with the names of the settings and never their values. The same problem is reported
  * once, not at every call.
@@ -46,13 +47,14 @@ export function settingsReader(fromClient: Values, file: string, report: (proble
   return () => {
     const problems: string[] = [];
     let fromFile: Values = {};
+    let unreadable = false;
     try {
       fromFile = parseEnv(readFileSync(file, 'utf8'));
     } catch (error) {
       // No file is the state before the setup. Anything else, such as a directory of that name, is a mistake.
       if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
-        explain([`Invalid configuration: ${file} cannot be read`]);
-        return { database: 'invalid_configuration', broker: 'invalid_configuration' };
+        problems.push(`Invalid configuration: ${file} cannot be read`);
+        unreadable = true;
       }
     }
     const values: Values = {};
@@ -65,16 +67,18 @@ export function settingsReader(fromClient: Values, file: string, report: (proble
     const broker = parse(BrokerSettings, values, problems);
     explain(problems);
     return {
-      database: !database
-        ? 'invalid_configuration'
-        : database.MCP_DATABASE_URL === undefined
-          ? 'not_configured'
-          : { url: database.MCP_DATABASE_URL, statementTimeoutMs: database.MCP_STATEMENT_TIMEOUT_MS },
-      broker: !broker
-        ? 'invalid_configuration'
-        : broker.MCP_RABBITMQ_MANAGEMENT_URL === undefined
-          ? 'not_configured'
-          : { url: broker.MCP_RABBITMQ_MANAGEMENT_URL, vhost: broker.MCP_RABBITMQ_VHOST },
+      database:
+        !database || (unreadable && !fromClient.MCP_DATABASE_URL)
+          ? 'invalid_configuration'
+          : database.MCP_DATABASE_URL === undefined
+            ? 'not_configured'
+            : { url: database.MCP_DATABASE_URL, statementTimeoutMs: database.MCP_STATEMENT_TIMEOUT_MS },
+      broker:
+        !broker || (unreadable && !fromClient.MCP_RABBITMQ_MANAGEMENT_URL)
+          ? 'invalid_configuration'
+          : broker.MCP_RABBITMQ_MANAGEMENT_URL === undefined
+            ? 'not_configured'
+            : { url: broker.MCP_RABBITMQ_MANAGEMENT_URL, vhost: broker.MCP_RABBITMQ_VHOST },
     };
   };
 }
