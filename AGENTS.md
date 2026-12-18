@@ -97,8 +97,8 @@ evidence it cannot see (logs, history, the contents of the dead-letter queue) an
 - `check_scores_consistency` and `pnpm reconcile` share `src/scoring/reconcile.ts`. Keep it that way (invariant 5).
 - The login reads an explicit list of tables. After a migration that adds a table, add it to that list if a tool needs it,
   and run `pnpm grant-readonly` again.
-- The logins are dedicated. `pnpm grant-readonly` revokes every membership, privilege and default privilege of the
-  PostgreSQL login before it grants, and the server refuses a login that is a member of any role, owns an object or can
+- The logins are dedicated. `pnpm grant-readonly` revokes every membership of the
+  PostgreSQL login and its privileges and default privileges in the application schema before it grants, and the server refuses a login that is a member of any role, owns an object or can
   write, now or on future objects, in any way that `findWriteAccess` in `src/db/readonly-role.ts` knows. A new kind of
   object in the schema, or a new privilege of PostgreSQL, needs a check there. The command also reads back the tags and
   permissions of the RabbitMQ user, and the server checks what that user can see of itself: its tags and virtual hosts.

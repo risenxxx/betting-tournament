@@ -482,7 +482,7 @@ is switched off in `stryker.config.json`.
   that uses them. The server is not part of the HTTP app, which works without it. `check_scores_consistency` shares its query
   with `pnpm reconcile`.
 - **Read-only by credentials, not by instructions.** The server gets a PostgreSQL login with `SELECT` on the application
-  tables and nothing else, and refuses to start with a login that could write: a superuser or another special attribute, a
+  tables. The grant command does not remove read privileges in other schemas. The server refuses to start with a login that could write: a superuser or another special attribute, a
   membership in any role whatever its `INHERIT` and `SET` options are (`SET ROLE` reaches what is not inherited, and the
   predefined roles such as `pg_write_all_data` are roles too), the ownership of an object, any privilege but `SELECT` on a table, a column
   or a sequence, also through `PUBLIC` (`REFERENCES` and `TRIGGER` change how a table behaves for its writers, `MAINTAIN`
