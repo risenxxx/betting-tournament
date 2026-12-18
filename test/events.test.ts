@@ -20,6 +20,69 @@ describe('bet.settled schema', () => {
     expect(() => parseBetEvent('bet.settled', { ...settled(), winAmount })).toThrow(RejectedEventError);
   });
 
+  // DECISIONS 30. The reason is all a producer sees, so it names the field and the form that is expected.
+  const reason = (body: unknown) => {
+    try {
+      parseBetEvent('bet.settled', body);
+    } catch (err) {
+      if (err instanceof RejectedEventError) return err.message;
+      throw err;
+    }
+    return 'accepted';
+  };
+  const notANumber = '✖ must be a decimal string such as "20.50", not a JSON number';
+
+  it.each(['stake', 'winAmount'] as const)('says that a JSON number in %s must be a decimal string', (field) => {
+    for (const number of [10, 20.5, 0, -1, 1e21]) {
+      expect(reason({ ...settled(), [field]: number })).toBe(`${notANumber}\n  → at ${field}`);
+    }
+  });
+
+  it('reports a JSON number in both amounts of the example of issue 17', () => {
+    const body = { betId: 'b1', playerId: 'alice', currency: 'USD', settledAt: '2026-12-05T10:00:00Z' };
+    expect(reason({ ...body, stake: 10, winAmount: 20.5 })).toBe(
+      `${notANumber}\n  → at stake\n${notANumber}\n  → at winAmount`,
+    );
+  });
+
+  it.each(['stake', 'winAmount'] as const)('says that a missing %s is required, not that it is a number', (field) => {
+    const { [field]: _, ...body } = settled();
+    expect(reason(body)).toBe(`✖ is required and must be a decimal string such as "20.50"\n  → at ${field}`);
+  });
+
+  it.each([
+    ['null', null],
+    ['a boolean', true],
+    ['an object', { amount: '10' }],
+    ['an array', ['10']],
+  ])('says that %s as an amount must be a decimal string, without calling it a number', (_, value) => {
+    for (const field of ['stake', 'winAmount']) {
+      expect(reason({ ...settled(), [field]: value })).toBe(
+        `✖ must be a decimal string such as "20.50"\n  → at ${field}`,
+      );
+    }
+  });
+
+  it.each(['-1', '1e3', '010', '.5', '1234567890123456789', '0.1234567890123456789'])(
+    'keeps the reason for a string in the wrong format: %s',
+    (stake) => {
+      expect(reason({ ...settled(), stake })).toBe('✖ must be a non-negative decimal string\n  → at stake');
+    },
+  );
+
+  it.each([
+    ['10', '10'],
+    ['10.50', '10.5'],
+    ['0', '0'],
+    ['0.00', '0'],
+    ['123456789012345678.123456789012345678', '123456789012345678.123456789012345678'],
+  ])('accepts "%s" as stake and winAmount', (written, stored) => {
+    expect(BetSettled.parse(settled({ stake: written, winAmount: written }))).toMatchObject({
+      stake: stored,
+      winAmount: stored,
+    });
+  });
+
   it.each(['0000-01-01T00:00:00Z', '0001-01-01T00:00:00+05:00', '9999-12-31T23:59:59-05:00'])(
     'rejects a time that PostgreSQL cannot store: %s',
     (time) => {
@@ -201,6 +264,14 @@ describe('configuration', () => {
 
   // The first one is `env` itself: the cases above fail only because of their change.
   // DECISIONS 4: "equal to 1", so every spelling of 1 that the decimal format allows.
+  // `USD_RATES` uses the same decimal schema as the amounts.
+  it('says that a numeric or a null rate must be a decimal string', () => {
+    const message = (USD_RATES: string) =>
+      Env.safeParse({ ...env, USD_RATES }).error?.issues.map((issue) => issue.message);
+    expect(message('{"USD":"1","EUR":1.08}')).toEqual(['must be a decimal string such as "20.50", not a JSON number']);
+    expect(message('{"USD":"1","EUR":null}')).toEqual(['must be a decimal string such as "20.50"']);
+  });
+
   it.each(['{"USD":"1"}', '{"USD":"1.00","EUR":"1.08"}', '{"USD":"1.0"}', '{"USD":"1.000000000000000000"}'])(
     'accepts USD_RATES %s',
     (USD_RATES) => {
