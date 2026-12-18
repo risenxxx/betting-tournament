@@ -168,7 +168,7 @@ export class ScoringService {
 
     const { latest } = await trx
       .selectFrom('bets')
-      // As text, because a JavaScript date would cut the precision of PostgreSQL.
+      // As text: the stored value goes back into PostgreSQL as it is, without a conversion to a JavaScript date.
       .select(sql<string | null>`MAX(settled_at)::text`.as('latest'))
       .where('player_id', '=', playerId)
       .where(IS_ACTIVE_WIN)
