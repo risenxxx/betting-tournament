@@ -126,7 +126,7 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   hid this, because it uses `TOURNAMENT_START` as the time of its events.
 - **Alternatives:** a default in the code, which would let a real deployment start without dates; a window around the current
   date, which still ignores older events.
-- **Consequences:** the demo never shows `out_of_window` unless a window is set. A real tournament sets its own dates. Narrowing
+- **Consequences:** the demo shows `out_of_window` only for times before 1970 or from 2100 on, unless a narrower window is set. A real tournament sets its own dates. Narrowing
   or otherwise changing the window later needs a new database (entry 22), and so does a start on volumes that recorded the former
   default. A test
   compares the two files, and the compose smoke test publishes an event with a `settledAt` of 2020.

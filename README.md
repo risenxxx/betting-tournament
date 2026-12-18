@@ -40,7 +40,7 @@ This starts PostgreSQL and RabbitMQ, applies the migrations, starts the app on p
 RabbitMQ UI is at http://localhost:15672 (`tournament` / `tournament`).
 
 The default tournament window is `1970-01-01T00:00:00Z` to `2100-01-01T00:00:00Z`: the start is included, the end is not. It is
-wide on purpose, so that the events of any other producer count, whatever `settledAt` it chooses. A bet outside the window is
+wide on purpose, so that the events of any other producer count, with past, current and near-future times in `settledAt`. A bet outside the window is
 acknowledged and ignored as `out_of_window`.
 
 The window is a setting of the deployment, `TOURNAMENT_START` and `TOURNAMENT_END`. The database keeps the window of its first
