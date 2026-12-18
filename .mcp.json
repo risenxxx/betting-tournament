@@ -2,7 +2,7 @@
   "mcpServers": {
     "tournament": {
       "command": "node",
-      "args": ["--env-file-if-exists=.env.mcp", "src/cli/mcp.ts"]
+      "args": ["src/cli/mcp.ts"]
     }
   }
 }

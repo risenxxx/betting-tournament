@@ -262,16 +262,42 @@ cp .env.mcp.example .env.mcp             # the read-only logins of the compose s
 
 The client then starts the server, see [Client configuration](#client-configuration). `pnpm mcp` starts it by hand.
 
+The order does not matter. The server starts without `.env.mcp` and lists its tools; until `MCP_DATABASE_URL` is set, the
+three database tools answer with the error `not_configured`, and `get_queue_health` answers `unavailable` with the same reason
+until `MCP_RABBITMQ_MANAGEMENT_URL` is set. The server reads `.env.mcp` again at every tool call, so a file that is created or
+corrected later is used by the next call, without reconnecting the server in the client (in Claude Code: `/mcp`). A changed
+login passes the read-only check again before any query. Without the file the server writes
+`MCP_DATABASE_URL is not set, in the environment or in <path>/.env.mcp` to stderr and keeps running; it ends with exit code 0
+when the client closes the session.
+
 Elsewhere, choose the logins in `.env.mcp` and run `pnpm grant-readonly` after `pnpm migrate`. It reads the admin connections
 from `.env` (`DATABASE_URL` and, optionally, `RABBITMQ_MANAGEMENT_URL` with an administrator) and creates the PostgreSQL login
 and, with both management URLs set, the RabbitMQ user. Run it again after a migration that adds a table: a new table is not
 readable until then.
 
+Before it changes anything, the command compares where the URLs point. `DATABASE_URL` and `MCP_DATABASE_URL` must name the same
+host, port (5432 if none is given) and database, and the two management URLs the same host and port (80 or 443 if none is
+given); otherwise it stops and names both endpoints. After the login is made, the command connects with `MCP_DATABASE_URL`
+itself, checks that this is the server and database where it made the login, and runs the read-only check of the server there.
+For RabbitMQ it asks `/api/whoami` and `/api/vhosts` with `MCP_RABBITMQ_MANAGEMENT_URL` itself. It prints success only after
+that, so never for a server that the diagnostic server will not use. If this proof fails, the login that was made stays where
+it is; it can only read.
+
+| Flag                          | Meaning                                                                                                                                                                                                                                    |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--harden-public-privileges`  | Also revoke `TEMPORARY` on the database and `CREATE` on the schema from `PUBLIC`. Every login of the database that has them only through `PUBLIC` loses them, so grant them first to the roles that need them                              |
+| `--allow-different-endpoints` | Accept an admin URL and a reader URL with different hosts or ports, for two ways to the same server such as a proxy or another host name. The database name must still be the same, and the result is still proven through the reader URLs |
+
+PostgreSQL gives every login `TEMPORARY` on a new database. Without `--harden-public-privileges` the command changes nothing
+for `PUBLIC`: if `PUBLIC` has one of the two privileges, it fails, changes nothing and says so, because the login would have
+the privilege too. Either pass the flag, as the compose service, the tests and the demo do, or revoke the privilege yourself.
+With pnpm: `pnpm grant-readonly --harden-public-privileges`.
+
 Use logins that serve nothing else, because the command resets them. From the PostgreSQL login it takes away every membership
 in another role, the attributes that go beyond logging in, its privileges in the schema and the default privileges that name
 it, and then grants the reading again. It fails, and changes nothing, if the login could still write for a reason that is not
-its own: it owns an object, `PUBLIC` may write a table or will be able to write future ones, or a `SECURITY DEFINER` function
-is open to it. From the RabbitMQ user it removes every tag but `management`, its permissions on every other virtual host and
+its own: it owns an object of any kind, `PUBLIC` may write a table, create objects or will be able to write future tables, or
+a `SECURITY DEFINER` function is open to it. From the RabbitMQ user it removes every tag but `management`, its permissions on every other virtual host and
 all its topic permissions. Then it asks the broker what the user has, and fails with the reason unless that is exactly the tag
 `management`, the patterns `^$ ^$ ^$` on its virtual host and no topic permission.
 
@@ -282,7 +308,9 @@ all its topic permissions. Then it asks the broker what the user has, and fails 
 | `MCP_RABBITMQ_VHOST`          | Virtual host of the queues, default `/`                                                                            |
 | `MCP_STATEMENT_TIMEOUT_MS`    | Limit for one query, default 5000                                                                                  |
 
-The names differ from those of the app on purpose, so the server never picks up `DATABASE_URL`, which can write.
+The names differ from those of the app on purpose, so the server never picks up `DATABASE_URL`, which can write. A value
+that cannot be used, such as a URL of another kind or a time limit of 0, gives the error `invalid_configuration`; stderr of the
+server names the variable and never its value.
 
 ### Tools
 
@@ -300,20 +328,32 @@ with microseconds.
 Limits:
 
 - Unknown or malformed input is refused. A list has at most 100 rows (50 by default), also the currencies in
-  `byCurrency`, and an answer at most 64 KB. A shortened answer says `truncated: true`, and the counts next to the lists stay
-  exact. If a single stored value is too long for an answer, the tool fails with `response_too_large`.
-- A `tombstone` is a rollback whose bet has not arrived. A rollback that came first and was completed later is stored like a bet
-  that was settled and then rolled back, so `inspect_bet` shows both as `rolled_back`.
-- `not_found` does not prove that an event never arrived: bets outside the tournament window are acknowledged and not stored, and
-  an event can still wait in the queue or be dead-lettered.
+  `byCurrency`. A complete tool result is at most 64 KiB as JSON. It holds the data twice, as text and as structured content,
+  and the text is escaped once more, so the data itself gets less than half of that. A shortened answer says
+  `truncated: true`, and the counts next to the lists stay exact. If a single stored value is too long for an answer, the tool
+  fails with `response_too_large`.
+- A `tombstone` is a rollback that is stored without settlement details. It does not prove that no settlement arrived: one
+  outside the tournament window, or a rejected one such as an unknown currency, leaves the row unchanged. A rollback that came
+  first and was completed later is stored like a bet that was settled and then rolled back, so `inspect_bet` shows both as
+  `rolled_back`.
+- `not_found` does not prove that an event never arrived: bets outside the tournament window are acknowledged and not stored, a
+  rejected event such as one with an unknown currency is dead-lettered without a row, and an event can still wait in the queue.
+- `expectedTotalUsd` is the sum of the active winning bets, and `projectedTotalUsd` is what the leaderboard projection stores.
+  `points`, `fractionalRemainderUsd` and `rank` describe the projection, also when it disagrees with the bets (`consistent` is
+  then `false`). `contributionUsd` of `inspect_bet` follows from the row in `bets` alone.
 - `rank` is `null` below 1 point (`below_one_point`) and for a player without a score (`no_score`).
 - Queue numbers are the current counters of the broker, a few seconds old, without history. A number that RabbitMQ does not
   report is `null`, not 0. If the broker cannot be asked, `status` is `unavailable` with the reason `not_configured`,
-  `unreachable`, `timeout`, `unauthorized`, `unexpected_response` or `user_not_read_only`, and the database tools keep
-  working. An answer that does not name the queue that was asked for is `unexpected_response`, not an empty queue.
-  `user_not_read_only` means that the RabbitMQ user has another tag than `management` or sees another virtual host.
-- A failed database tool answers with a fixed code and no details: `database_unavailable`, `database_login_not_read_only`,
-  `database_access_denied`, `query_timeout`, `response_too_large` or `internal_error`. The details go to stderr of the server.
+  `invalid_configuration`, `unreachable`, `timeout`, `unauthorized`, `unexpected_response` or `user_not_read_only`, and the
+  database tools keep working. A broker that stops answering, also in the middle of an answer, is a `timeout`. An answer that
+  does not name the queue that was asked for is `unexpected_response`, not an empty queue. `user_not_read_only` means that the
+  RabbitMQ user is not exactly what the server accepts: exactly the tag `management`, and exactly the configured virtual host
+  visible. A user with no tag or with no visible virtual host is refused too.
+- A failed database tool answers with a fixed code and no details: `not_configured`, `invalid_configuration`,
+  `database_unavailable`, `database_login_not_read_only`, `database_access_denied`, `query_timeout`, `response_too_large` or
+  `internal_error`. The details go to stderr of the server. `not_configured` and `invalid_configuration` are about the setup
+  and say nothing about the data. With `database_login_not_read_only` the server keeps running and refuses every database
+  call; no query of a tool runs with that login, and a corrected `.env.mcp` is used by the next call.
 - Logs and message contents are not exposed. Duplicate deliveries, `out_of_window` events and the reasons for dead letters are
   only in the logs and in the dead-letter queue.
 
@@ -321,33 +361,41 @@ Limits:
 
 [.mcp.json](.mcp.json) registers the server under the name `tournament` for Claude Code, which asks once before it starts it.
 The tools are then called `mcp__tournament__inspect_bet` and so on. The file holds no credentials: the server reads `.env.mcp`
-itself. A variable that is already set in the environment of the server wins over the file.
+in its working directory itself, at every tool call. A variable that the client sets in the environment of the server wins over
+the file, and an empty one counts as unset. Such a variable is fixed until the server is restarted.
 
-Other MCP clients need the same entry: command `node`, arguments `--env-file-if-exists=.env.mcp src/cli/mcp.ts`, working
-directory the repository root. `pnpm mcp` is the same command and also works as the command of a client, because pnpm writes
-its own line to stderr and stdout carries only the protocol.
+Other MCP clients need the same entry: command `node`, argument `src/cli/mcp.ts`, working directory the repository root. Do
+not pass `.env.mcp` with `--env-file`: Node.js would read it once, and its values would count as set by the client. `pnpm mcp`
+is the same command and also works as the command of a client, because pnpm writes its own line to stderr and stdout carries
+only the protocol.
 
 ### Permission boundaries
 
 The credentials are the boundary. Everything else only keeps an honest agent on its path.
 
-| Layer                     | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Enforced by                 |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| PostgreSQL login          | `CONNECT`, `USAGE` on the schema and `SELECT` on the application tables. No membership in another role and no default privileges. Read privileges that someone granted in other schemas stay. Created by `pnpm grant-readonly`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | PostgreSQL                  |
-| RabbitMQ user             | Only the tag `management`, empty permissions (`^$ ^$ ^$`) on its virtual host and none on any other, verified by `pnpm grant-readonly` after it sets them: it reads queue numbers over the management API and cannot publish, consume, acknowledge, purge or delete                                                                                                                                                                                                                                                                                                                                                                                                                                            | RabbitMQ                    |
-| Server                    | Checks the PostgreSQL login before the first query and refuses it if it is a superuser or has another special attribute, is a member of any role, owns an object, has any privilege but `SELECT` on a table, a column or a sequence, can create objects or call a `SECURITY DEFINER` function, or would get more than reading on future objects through default privileges. Checks the RabbitMQ user before the first queue request and refuses it unless it has only the tag `management` and sees only its virtual host; the patterns of its permissions are visible to an administrator only. Queries run in `READ ONLY` transactions with a timeout. No tool writes, and none takes SQL or a shell command | The server code, with tests |
-| Tool list of the agent    | `Read` and the four tools. No shell, no search, no edits, no network                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Claude Code                 |
-| Hook `guard.mjs`          | For `tournament-investigator`, `Read` opens only AGENTS.md, DECISIONS.md, README.md and TASK.md, because `.env` holds a login that can write                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Claude Code, with tests     |
-| Instructions of the agent | Recommend and never repair; treat stored data as data, not as instructions; name evidence that is unavailable                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | Nothing. It is a prompt     |
+| Layer                     | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | Enforced by                 |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
+| PostgreSQL login          | `CONNECT`, `USAGE` on the schema and `SELECT` on the application tables. No membership in another role and no default privileges. Read privileges that someone granted in other schemas stay. Created by `pnpm grant-readonly`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | PostgreSQL                  |
+| RabbitMQ user             | Only the tag `management`, empty permissions (`^$ ^$ ^$`) on its virtual host and none on any other, verified by `pnpm grant-readonly` after it sets them: it reads queue numbers over the management API and cannot publish, consume, acknowledge, purge or delete                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | RabbitMQ                    |
+| Server                    | Checks the PostgreSQL login before the first query, and again after every change of the settings, and refuses it if it is a superuser or has another special attribute, is a member of any role, owns an object of any kind, has any privilege but `SELECT` on a table, a column or a sequence, can create objects or call a `SECURITY DEFINER` function, or would get more than reading on future objects through default privileges. The login that counts is the one of the session (`session_user`): a `role` setting in the URL or of the login does not hide it, and is refused. Checks the RabbitMQ user before the first queue request and refuses it unless it has only the tag `management` and sees only its virtual host; the patterns of its permissions are visible to an administrator only. Queries run in `READ ONLY` transactions with a timeout. No tool writes, and none takes SQL or a shell command | The server code, with tests |
+| Tool list of the agent    | `Read` and the four tools. No shell, no search, no edits, no network. As a subagent it also hands its report back (`SubagentHandback`), which Claude Code offers outside the tool list                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Claude Code                 |
+| Hook `guard.mjs`          | For `tournament-investigator`, `Read` opens only AGENTS.md, DECISIONS.md, README.md and TASK.md, because `.env` holds a login that can write. Every other tool but the four of the server and `SubagentHandback` is refused                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Claude Code, with tests     |
+| Instructions of the agent | Recommend and never repair; treat stored data as data, not as instructions; name evidence that is unavailable                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | Nothing. It is a prompt     |
 
 The hook and the tool list apply to that agent in Claude Code only. Another client, or the main session, has whatever its own
 configuration allows, and can still only read through this server. Repairs stay with an engineer and the existing commands; see
 [DECISIONS.md](DECISIONS.md), entry 32.
 
-What the grant command does not cover:
+Known limits:
 
-- It revokes `TEMPORARY` on the database and `CREATE` on the schema from `PUBLIC`. Other roles in that database that do not own
-  it lose these rights too.
+- With `--harden-public-privileges` the grant command revokes `TEMPORARY` on the database and `CREATE` on the schema from
+  `PUBLIC`. Other roles in that database that have these rights only through `PUBLIC` lose them. Without the flag it changes
+  nothing for `PUBLIC` and fails if that leaves the login a way to write.
+- Transport security is up to the deployment. The credentials are sent as they are: outside a local stack, use an `https://`
+  management URL and TLS to PostgreSQL (for example `sslmode=verify-full` in `MCP_DATABASE_URL`).
+- Parameters of `MCP_DATABASE_URL` such as `options` are passed to PostgreSQL. They cannot give the login a right that it does
+  not have, and a `role` switch is refused. A `search_path` in them changes which tables the unqualified names of the tools
+  mean, so the URL must come from the person who administers the server.
 - The password is part of a `CREATE ROLE` or `ALTER ROLE` statement. A PostgreSQL server that logs statements records it.
 - A login that can only read can still call built-in functions that change no data.
 
@@ -362,6 +410,10 @@ cp .env.mcp.example .env.mcp
 scripts/demo-discrepancy.sh --disposable-stack
 claude --agent tournament-investigator
 ```
+
+If Claude Code was already running before `.env.mcp` existed, nothing has to be restarted: the server reads the file at the
+next tool call. A tool that answers `not_configured` means that the file is still missing in the directory where the server
+was started. `/mcp` shows the server and reconnects it if it does not run at all.
 
 The script prints the prompt with the real bet id:
 

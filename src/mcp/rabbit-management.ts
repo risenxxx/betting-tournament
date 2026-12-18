@@ -40,8 +40,28 @@ async function request(api: ManagementApi, method: string, path: string, body?: 
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
   } catch (error) {
-    throw new ManagementError(error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'unreachable');
+    throw new ManagementError(transportFailure(error));
   }
+}
+
+function transportFailure(error: unknown): ManagementFailure {
+  return error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'unreachable';
+}
+
+/**
+ * The body arrives after the headers, and the time limit of the request covers it too. Text that is not JSON, or
+ * JSON of another shape, is an unexpected response; a body that does not arrive is a timeout or a lost connection.
+ */
+async function readBody<T>(response: Response, schema: z.ZodType<T>): Promise<T> {
+  let json: unknown;
+  try {
+    json = await response.json();
+  } catch (error) {
+    throw new ManagementError(error instanceof SyntaxError ? 'unexpected_response' : transportFailure(error));
+  }
+  const parsed = schema.safeParse(json);
+  if (!parsed.success) throw new ManagementError('unexpected_response');
+  return parsed.data;
 }
 
 const Count = z.number().int().nonnegative().optional();
@@ -83,22 +103,16 @@ export async function observeQueue(api: ManagementApi, queue: string): Promise<Q
   if (response.status === 401 || response.status === 403) throw new ManagementError('unauthorized');
   if (!response.ok) throw new ManagementError('unexpected_response');
 
-  let parsed;
-  try {
-    parsed = QueueResponse.safeParse(await response.json());
-  } catch {
-    throw new ManagementError('unexpected_response');
-  }
-  if (!parsed.success) throw new ManagementError('unexpected_response');
-  const { name, vhost = api.vhost } = parsed.data;
+  const data = await readBody(response, QueueResponse);
+  const { name, vhost = api.vhost } = data;
   if (name !== queue || vhost !== api.vhost) throw new ManagementError('unexpected_response');
-  const stats = parsed.data.message_stats;
+  const stats = data.message_stats;
   return {
     exists: true,
-    consumers: parsed.data.consumers ?? null,
-    ready: parsed.data.messages_ready ?? null,
-    unacknowledged: parsed.data.messages_unacknowledged ?? null,
-    delayedRetries: parsed.data.messages_delayed ?? null,
+    consumers: data.consumers ?? null,
+    ready: data.messages_ready ?? null,
+    unacknowledged: data.messages_unacknowledged ?? null,
+    delayedRetries: data.messages_delayed ?? null,
     rates: stats
       ? { publish: stats.publish_details?.rate ?? null, deliver: stats.deliver_get_details?.rate ?? null }
       : null,
@@ -121,14 +135,7 @@ async function read<T>(api: ManagementApi, path: string, schema: z.ZodType<T>): 
   const response = await request(api, 'GET', path);
   if (response.status === 401 || response.status === 403) throw new ManagementError('unauthorized');
   if (!response.ok) throw new ManagementError('unexpected_response');
-  let parsed;
-  try {
-    parsed = schema.safeParse(await response.json());
-  } catch {
-    throw new ManagementError('unexpected_response');
-  }
-  if (!parsed.success) throw new ManagementError('unexpected_response');
-  return parsed.data;
+  return readBody(response, schema);
 }
 
 const checked = new WeakSet<ManagementApi>();

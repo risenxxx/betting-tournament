@@ -1,16 +1,25 @@
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { sql } from 'kysely';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join, resolve as resolvePath } from 'node:path';
 import { Connection } from 'rabbitmq-client';
 import { afterAll, beforeAll, beforeEach, describe, expect, inject, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createDb } from '../src/db/database.ts';
 import { findWriteAccess, grantReadOnly } from '../src/db/readonly-role.ts';
-import { ensureMonitoringUser, managementApi } from '../src/mcp/rabbit-management.ts';
-import { fitResponse } from '../src/mcp/tools/shared.ts';
+import {
+  ensureMonitoringOnly,
+  ensureMonitoringUser,
+  managementApi,
+  ManagementError,
+  observeQueue,
+} from '../src/mcp/rabbit-management.ts';
+import { fitResponse, toolResult } from '../src/mcp/tools/shared.ts';
 import {
   DEAD_LETTER_EXCHANGE,
   DEAD_LETTER_QUEUE,
@@ -41,8 +50,12 @@ interface Server {
 }
 const servers: Server[] = [];
 
-async function startServer(env: Record<string, string> = environment): Promise<Server> {
-  const transport = new StdioClientTransport({ command: 'node', args: ['src/cli/mcp.ts'], env, stderr: 'pipe' });
+// The server reads `.env.mcp` of its working directory. An empty one keeps the tests apart from a file of the developer.
+const emptyDirectory = mkdtempSync(join(tmpdir(), 'mcp-test-'));
+const entryPoint = resolvePath('src/cli/mcp.ts');
+
+async function startServer(env: Record<string, string> = environment, cwd = emptyDirectory): Promise<Server> {
+  const transport = new StdioClientTransport({ command: 'node', args: [entryPoint], env, cwd, stderr: 'pipe' });
   let stderr = '';
   transport.stderr?.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
   const client = new Client({ name: 'test', version: '1.0.0' });
@@ -74,6 +87,11 @@ async function failure(name: string, args: Json = {}, { client } = server): Prom
 function text(result: { content?: unknown }): string {
   const [block] = z.tuple([z.object({ type: z.literal('text'), text: z.string() })]).parse(result.content);
   return block.text;
+}
+
+/** The size of a tool result as the client receives it, with both representations of the data. */
+function resultBytes(result: unknown): number {
+  return Buffer.byteLength(JSON.stringify(result));
 }
 
 /** A local port that nothing listens on. */
@@ -115,15 +133,156 @@ describe('discovery', () => {
     }
   });
 
-  it('writes nothing but the protocol to stdout and starts without the settings of the app', () => {
-    // The client above would have failed on any other line. This shows the refusal without a database URL.
-    const { status, stdout, stderr } = spawnSync('node', ['src/cli/mcp.ts'], {
+  it('writes nothing but the protocol to stdout, also when it starts without any setting', () => {
+    // The client above would have failed on any other line. Here stdin is closed at once, which ends the session.
+    const { status, stdout, stderr } = spawnSync('node', [entryPoint], {
       env: { PATH: environment.PATH, DATABASE_URL: config.DATABASE_URL },
+      cwd: emptyDirectory,
       encoding: 'utf8',
+      input: '',
     });
-    expect(status).toBe(1);
-    expect(stdout).toBe('');
-    expect(stderr).toContain('MCP_DATABASE_URL');
+    expect(stderr).toContain('MCP_DATABASE_URL is not set');
+    expect(stderr).toContain('.env.mcp');
+    expect({ status, stdout }).toEqual({ status: 0, stdout: '' });
+  });
+});
+
+describe('the configuration', () => {
+  let directory: string;
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), 'mcp-test-'));
+  });
+  const write = (settings: Record<string, string>) =>
+    writeFileSync(
+      join(directory, '.env.mcp'),
+      Object.entries(settings)
+        .map(([name, value]) => `${name}=${value}\n`)
+        .join(''),
+    );
+  const bare = { PATH: environment.PATH };
+  const databaseTools = [
+    ['inspect_bet', { betId: 'bet-1' }],
+    ['explain_player_score', { playerId: 'alice' }],
+    ['check_scores_consistency', {}],
+  ] as const;
+  const codes = async (started: Server) => {
+    const answers = [];
+    for (const [name, args] of databaseTools) {
+      const result = await started.client.callTool({ name, arguments: args });
+      answers.push(result.isError ? Json.parse(JSON.parse(text(result)))['error'] : 'ok');
+    }
+    return answers;
+  };
+  const notConfigured = {
+    code: 'not_configured',
+    message:
+      'The diagnostic server has no PostgreSQL login: MCP_DATABASE_URL is not set. Copy .env.mcp.example to ' +
+      '.env.mcp in the project directory, or set the variable in the client. The file is read again at the next ' +
+      'call, without a restart. This is about the setup and says nothing about the tournament data.',
+  };
+  const invalid = {
+    code: 'invalid_configuration',
+    message:
+      'A setting of the diagnostic server is not valid; its log on stderr names it. Correct .env.mcp or the ' +
+      'variables of the client. The file is read again at the next call. Nothing was read.',
+  };
+  const refused = {
+    code: 'database_login_not_read_only',
+    message: 'The configured PostgreSQL login can write, so the server refuses to use it.',
+  };
+
+  it('is not needed to start: the tools are listed and answer not_configured until .env.mcp exists', async () => {
+    const started = await startServer(bare, directory);
+    const { tools } = await started.client.listTools();
+    expect(tools).toHaveLength(4);
+    expect(await codes(started)).toEqual([notConfigured, notConfigured, notConfigured]);
+    expect(await call('get_queue_health', {}, started)).toMatchObject({
+      status: 'unavailable',
+      reason: 'not_configured',
+    });
+
+    // Created after the start. The next call reads it; the client does not reconnect.
+    write({ MCP_DATABASE_URL: mcpDatabaseUrl });
+    expect(await codes(started)).toEqual(['ok', 'ok', 'ok']);
+    expect(await call('get_queue_health', {}, started)).toMatchObject({ reason: 'not_configured' });
+    write({ MCP_DATABASE_URL: mcpDatabaseUrl, MCP_RABBITMQ_MANAGEMENT_URL: mcpManagementUrl });
+    expect(await call('get_queue_health', {}, started)).toMatchObject({ status: 'ok' });
+
+    // Taken away again.
+    rmSync(join(directory, '.env.mcp'));
+    expect(await codes(started)).toEqual([notConfigured, notConfigured, notConfigured]);
+  });
+
+  it('does not use the settings of the app, from the client or from the file', async () => {
+    write({ DATABASE_URL: config.DATABASE_URL });
+    const started = await startServer({ ...bare, DATABASE_URL: config.DATABASE_URL }, directory);
+    expect(await codes(started)).toEqual([notConfigured, notConfigured, notConfigured]);
+  });
+
+  it('with a login that can write is refused at every call, and the corrected file is used', async () => {
+    await scoring.settle(settled());
+    write({ MCP_DATABASE_URL: config.DATABASE_URL });
+    const started = await startServer(bare, directory);
+    expect(await codes(started)).toEqual([refused, refused, refused]);
+    expect(started.stderr()).toContain('is not read-only: it is a superuser');
+    expect(started.stderr()).not.toContain(new URL(config.DATABASE_URL).password);
+
+    write({ MCP_DATABASE_URL: mcpDatabaseUrl });
+    expect(await call('inspect_bet', { betId: 'bet-1' }, started)).toMatchObject({ state: 'settled' });
+
+    // A changed login is checked again before any query, also after one that passed.
+    write({ MCP_DATABASE_URL: config.DATABASE_URL });
+    expect(await codes(started)).toEqual([refused, refused, refused]);
+    write({ MCP_DATABASE_URL: mcpDatabaseUrl });
+    expect(await codes(started)).toEqual(['ok', 'ok', 'ok']);
+  });
+
+  it('prefers the variables of the client to the file', async () => {
+    const nowhere = `postgres://mcp_reader:reader-secret@127.0.0.1:${await closedPort()}/postgres`;
+    const unavailable = expect.objectContaining({ code: 'database_unavailable' });
+
+    write({ MCP_DATABASE_URL: nowhere, MCP_RABBITMQ_MANAGEMENT_URL: 'http://user:pass@127.0.0.1:1' });
+    const fromClient = await startServer(environment, directory);
+    expect(await codes(fromClient)).toEqual(['ok', 'ok', 'ok']);
+    expect(await call('get_queue_health', {}, fromClient)).toMatchObject({ status: 'ok' });
+
+    write({ MCP_DATABASE_URL: mcpDatabaseUrl });
+    const wrongInClient = await startServer({ ...bare, MCP_DATABASE_URL: nowhere }, directory);
+    expect(await codes(wrongInClient)).toEqual([unavailable, unavailable, unavailable]);
+    // What the client leaves open comes from the file.
+    write({ MCP_DATABASE_URL: mcpDatabaseUrl, MCP_RABBITMQ_MANAGEMENT_URL: mcpManagementUrl });
+    expect(await call('get_queue_health', {}, wrongInClient)).toMatchObject({ status: 'ok' });
+  });
+
+  it.each([
+    ['another kind of URL', { MCP_DATABASE_URL: 'mysql://reader:hunter2-secret@127.0.0.1/tournament' }],
+    ['text that is no URL', { MCP_DATABASE_URL: 'reader:hunter2-secret@127.0.0.1' }],
+    ['a URL without a login', { MCP_DATABASE_URL: 'postgres://127.0.0.1/hunter2-secret' }],
+    [
+      'a time limit that is no number',
+      { MCP_DATABASE_URL: mcpDatabaseUrl, MCP_STATEMENT_TIMEOUT_MS: 'hunter2-secret' },
+    ],
+    ['no time limit at all', { MCP_DATABASE_URL: mcpDatabaseUrl, MCP_STATEMENT_TIMEOUT_MS: '0' }],
+  ])('with %s has a fixed code, and the detail is on stderr only', async (_, settings) => {
+    write(settings);
+    const started = await startServer(bare, directory);
+    expect(await codes(started)).toEqual([invalid, invalid, invalid]);
+    expect(started.stderr()).toMatch(/MCP_DATABASE_URL|MCP_STATEMENT_TIMEOUT_MS/);
+    expect(started.stderr()).not.toContain('hunter2-secret');
+
+    write({ MCP_DATABASE_URL: mcpDatabaseUrl });
+    expect(await codes(started)).toEqual(['ok', 'ok', 'ok']);
+  });
+
+  it('with a management URL that is not valid keeps the database tools working', async () => {
+    write({ MCP_DATABASE_URL: mcpDatabaseUrl, MCP_RABBITMQ_MANAGEMENT_URL: 'amqp://user:hunter2-secret@127.0.0.1' });
+    const started = await startServer(bare, directory);
+    const health = await call('get_queue_health', {}, started);
+    expect(health).toMatchObject({ status: 'unavailable', reason: 'invalid_configuration', main: null });
+    expect(JSON.stringify(health)).not.toContain('hunter2');
+    expect(started.stderr()).toContain('MCP_RABBITMQ_MANAGEMENT_URL');
+    expect(started.stderr()).not.toContain('hunter2-secret');
+    expect(await codes(started)).toEqual(['ok', 'ok', 'ok']);
   });
 });
 
@@ -148,7 +307,7 @@ describe('inspect_bet', () => {
       contributionUsd: '0',
       contributionReason: null,
       tournamentWindow: { startsAt: '2026-01-01T00:00:00.000000Z', endsAt: '2026-02-01T00:00:00.000000Z' },
-      note: expect.stringContaining('does not prove that no event arrived'),
+      note: expect.stringMatching(/^(?!.*conflict).*does not prove that no event arrived/),
     });
   });
 
@@ -163,8 +322,11 @@ describe('inspect_bet', () => {
       rolledBackAt: '2026-01-10T00:01:00.000000Z',
       contributionUsd: '0',
       contributionReason: 'tombstone',
-      note: expect.stringContaining('has not'),
+      note: expect.stringContaining('does not prove that no settlement arrived'),
     });
+    // A settlement did arrive, outside the window. It is not stored, and the row stays what it was.
+    expect(await scoring.settle(settled({ settledAt: '2026-03-01T00:00:00.000Z' }))).toBe('out_of_window');
+    expect(await call('inspect_bet', { betId: 'bet-1' })).toMatchObject({ state: 'tombstone', settledAt: null });
   });
 
   it('reports a settled bet with the applied rate and exact amounts', async () => {
@@ -324,19 +486,24 @@ describe('explain_player_score', () => {
     });
     const lists = z.looseObject({ activeWins: z.array(z.unknown()), rolledBack: z.array(z.unknown()) });
     const explained = lists.parse(result.structuredContent);
-    expect(Buffer.byteLength(JSON.stringify(explained))).toBeLessThanOrEqual(64 * 1024);
-    expect(Buffer.byteLength(text(result))).toBeLessThanOrEqual(64 * 1024);
+    // The whole result as the client receives it: the data is in it twice, as text and as structured content.
+    expect(resultBytes(result)).toBeLessThanOrEqual(64 * 1024);
+    expect(resultBytes(result)).toBeGreaterThan(60 * 1024);
+    expect(JSON.parse(text(result))).toEqual(result.structuredContent);
     expect(explained).toMatchObject({ activeWinCount: 100, rolledBackCount: 100, truncated: true });
     expect(explained.activeWins.length).toBeLessThan(100);
-    expect(explained.activeWins.length).toBeGreaterThan(50);
+    expect(explained.activeWins.length).toBeGreaterThan(20);
     expect(Math.abs(explained.activeWins.length - explained.rolledBack.length)).toBeLessThanOrEqual(1);
   });
 
   it('shortens the longest list first and leaves a response that fits alone', () => {
     const output = { truncated: false, a: ['x'.repeat(40), 'y'.repeat(40), 'z'.repeat(40)], b: ['w'.repeat(40)] };
     expect(fitResponse(structuredClone(output), [], 1_000)).toEqual(output);
-    const fitted = fitResponse(output, [output.a, output.b], 150);
+    // The limit is for the whole tool result, which holds the data as text and as structured content.
+    const fitted = fitResponse(output, [output.a, output.b], 330);
     expect(fitted).toEqual({ truncated: true, a: ['x'.repeat(40)], b: ['w'.repeat(40)] });
+    expect(Buffer.byteLength(JSON.stringify(toolResult(fitted)))).toBeLessThanOrEqual(330);
+    expect(Buffer.byteLength(JSON.stringify(fitted))).toBeLessThan(165);
     // Nothing left to drop: the loop ends.
     expect(fitResponse({ truncated: false, a: [] }, [[]], 1)).toEqual({ truncated: false, a: [] });
   });
@@ -791,13 +958,20 @@ describe('the configured credentials cannot write', () => {
 });
 
 describe('start', () => {
-  const start = (MCP_DATABASE_URL: string) =>
-    spawnSync('node', ['src/cli/mcp.ts'], { env: { ...environment, MCP_DATABASE_URL }, encoding: 'utf8', input: '' });
+  /** The log of a server that was started with this login and has refused a tool call because of it. */
+  const start = async (MCP_DATABASE_URL: string) => {
+    const started = await startServer({ ...environment, MCP_DATABASE_URL });
+    expect(JSON.parse(await failure('inspect_bet', { betId: 'bet-1' }, started))).toEqual({
+      error: {
+        code: 'database_login_not_read_only',
+        message: 'The configured PostgreSQL login can write, so the server refuses to use it.',
+      },
+    });
+    return started.stderr();
+  };
 
-  it('is refused with a superuser, such as the login of the app', () => {
-    const { status, stdout, stderr } = start(config.DATABASE_URL);
-    expect(status).toBe(1);
-    expect(stdout).toBe('');
+  it('is refused with a superuser, such as the login of the app', async () => {
+    const stderr = await start(config.DATABASE_URL);
     expect(stderr).toContain('The login of MCP_DATABASE_URL is not read-only: it is a superuser');
     expect(stderr).toContain('pnpm grant-readonly');
     expect(stderr).not.toContain(new URL(config.DATABASE_URL).password);
@@ -810,12 +984,9 @@ describe('start', () => {
     try {
       for (const privilege of ['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE']) {
         await sql`GRANT ${sql.raw(privilege)} ON player_scores TO mcp_writer`.execute(admin);
-        const { status, stderr } = start(
-          mcpDatabaseUrl.replace('mcp_reader:reader-secret', 'mcp_writer:writer-secret'),
-        );
+        const stderr = await start(mcpDatabaseUrl.replace('mcp_reader:reader-secret', 'mcp_writer:writer-secret'));
         expect(stderr).toContain('is not read-only: it can write public.player_scores.');
         expect(stderr).not.toContain('writer-secret');
-        expect(status).toBe(1);
         await sql`REVOKE ALL ON player_scores FROM mcp_writer`.execute(admin);
       }
     } finally {
@@ -857,6 +1028,142 @@ describe('start', () => {
     expect(await call('inspect_bet', { betId: 'bet-1' }, await startServer())).toMatchObject({ state: 'not_found' });
   });
 
+  describe('the grant command and the server that each URL points to', () => {
+    // The same server under another name: the containers listen on localhost.
+    const otherName = (url: string) => {
+      const changed = new URL(url);
+      changed.hostname = changed.hostname === '127.0.0.1' ? 'localhost' : '127.0.0.1';
+      return changed.href;
+    };
+    const secrets = /reader-secret|monitor-secret|other-secret|guest:guest|postgres:test/;
+    const grant = (env: Record<string, string>, ...flags: string[]) =>
+      spawnSync('node', ['src/cli/grant-readonly.ts', ...flags], {
+        env: { PATH: environment.PATH, DATABASE_URL: config.DATABASE_URL, ...env },
+        encoding: 'utf8',
+      });
+    const roleExists = async (name: string) => {
+      const { rows } = await sql`SELECT FROM pg_roles WHERE rolname = ${name}`.execute(admin);
+      return rows.length > 0;
+    };
+    const userExists = async (name: string) => {
+      const url = new URL(inject('rabbitmqManagementUrl'));
+      const authorization = `Basic ${Buffer.from(`${url.username}:${url.password}`).toString('base64')}`;
+      const { status } = await fetch(`${url.origin}/api/users/${name}`, { headers: { authorization } });
+      return status === 200;
+    };
+    const otherReader = mcpDatabaseUrl.replace('mcp_reader:reader-secret', 'mcp_other:other-secret');
+    const otherMonitor = mcpManagementUrl.replace('mcp_monitor:monitor-secret', 'mcp_other:other-secret');
+    const cleanUp = async () => {
+      await sql`DROP OWNED BY mcp_other`.execute(admin).catch(() => {});
+      await sql`DROP ROLE IF EXISTS mcp_other`.execute(admin);
+      const url = new URL(inject('rabbitmqManagementUrl'));
+      const authorization = `Basic ${Buffer.from(`${url.username}:${url.password}`).toString('base64')}`;
+      await fetch(`${url.origin}/api/users/mcp_other`, { method: 'DELETE', headers: { authorization } });
+    };
+    beforeEach(cleanUp);
+    afterAll(cleanUp);
+
+    it('refuses a PostgreSQL URL with another host or port before it changes anything', async () => {
+      const elsewhere = new URL(otherReader);
+      elsewhere.port = `${await closedPort()}`;
+      for (const url of [otherName(otherReader), elsewhere.href]) {
+        const { status, stdout, stderr } = grant({
+          MCP_DATABASE_URL: url,
+          RABBITMQ_MANAGEMENT_URL: inject('rabbitmqManagementUrl'),
+          MCP_RABBITMQ_MANAGEMENT_URL: otherMonitor,
+        });
+        const [made, used] = [new URL(config.DATABASE_URL), new URL(url)];
+        expect(stderr).toContain(
+          `DATABASE_URL points to PostgreSQL at ${made.hostname}:${made.port}, and MCP_DATABASE_URL at ` +
+            `${used.hostname}:${used.port}.`,
+        );
+        expect(stderr).toContain('--allow-different-endpoints');
+        expect(stderr).not.toMatch(secrets);
+        expect({ status, stdout }).toEqual({ status: 1, stdout: '' });
+      }
+      expect(await roleExists('mcp_other')).toBe(false);
+      expect(await userExists('mcp_other')).toBe(false);
+    });
+
+    it('refuses a management URL with another host or port before it changes anything, PostgreSQL included', async () => {
+      const { status, stdout, stderr } = grant({
+        MCP_DATABASE_URL: otherReader,
+        RABBITMQ_MANAGEMENT_URL: inject('rabbitmqManagementUrl'),
+        MCP_RABBITMQ_MANAGEMENT_URL: otherName(otherMonitor),
+      });
+      expect(stderr).toMatch(
+        /RABBITMQ_MANAGEMENT_URL points to RabbitMQ at \S+:\d+, and MCP_RABBITMQ_MANAGEMENT_URL at/,
+      );
+      expect(stderr).not.toMatch(secrets);
+      expect({ status, stdout }).toEqual({ status: 1, stdout: '' });
+      expect(await roleExists('mcp_other')).toBe(false);
+      expect(await userExists('mcp_other')).toBe(false);
+    });
+
+    it('accepts another name of the same servers on request, and proves the result through the second URLs', async () => {
+      const { status, stdout, stderr } = grant(
+        {
+          MCP_DATABASE_URL: otherName(otherReader),
+          RABBITMQ_MANAGEMENT_URL: inject('rabbitmqManagementUrl'),
+          MCP_RABBITMQ_MANAGEMENT_URL: otherName(otherMonitor),
+        },
+        '--allow-different-endpoints',
+      );
+      expect(stderr).toBe('');
+      expect(status).toBe(0);
+      expect(stdout).toMatch(/PostgreSQL: the login "mcp_other" at \S+:\d+ can read/);
+      expect(stdout).toMatch(/RabbitMQ: the user "mcp_other" at \S+:\d+ can read/);
+      expect(stdout).not.toMatch(secrets);
+    });
+
+    it('prints no success for a server that the diagnostic server would not use', async () => {
+      // Allowed to differ, and they do: nothing listens where the second URL points.
+      const elsewhere = new URL(otherReader);
+      elsewhere.port = `${await closedPort()}`;
+      const database = grant({ MCP_DATABASE_URL: elsewhere.href }, '--allow-different-endpoints');
+      expect(database.stderr).toContain('but it cannot connect through MCP_DATABASE_URL');
+      expect(database.stderr).not.toMatch(secrets);
+      expect({ status: database.status, stdout: database.stdout }).toEqual({ status: 1, stdout: '' });
+
+      // A broker that knows the user by another description than the one that was just made.
+      const impostor = createHttpServer((request, response) => {
+        const answer = request.url === '/api/whoami' ? { name: 'mcp_other', tags: ['administrator'] } : [{ name: '/' }];
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(answer));
+      });
+      await new Promise((resolve) => impostor.listen(0, '127.0.0.1', () => resolve(undefined)));
+      const address = impostor.address();
+      if (address === null || typeof address === 'string') throw new Error('no port');
+      try {
+        const broker = await new Promise<{ status: number; stdout: string; stderr: string }>((resolve) =>
+          // Asynchronous, because the impostor answers from this process.
+          execFile(
+            'node',
+            ['src/cli/grant-readonly.ts', '--allow-different-endpoints'],
+            {
+              env: {
+                PATH: environment.PATH,
+                DATABASE_URL: config.DATABASE_URL,
+                MCP_DATABASE_URL: otherReader,
+                RABBITMQ_MANAGEMENT_URL: inject('rabbitmqManagementUrl'),
+                MCP_RABBITMQ_MANAGEMENT_URL: `http://mcp_other:other-secret@127.0.0.1:${address.port}`,
+              },
+              encoding: 'utf8',
+            },
+            (error, stdout, stderr) => resolve({ status: error ? 1 : 0, stdout, stderr }),
+          ),
+        );
+        expect(broker.stderr).toContain(
+          'does not show it as a reader of queue numbers: user_not_read_only. Do both point to the same broker?',
+        );
+        expect(broker.stderr).not.toMatch(secrets);
+        expect(broker.status).toBe(1);
+        expect(broker.stdout).not.toContain('RabbitMQ');
+      } finally {
+        await new Promise((resolve) => impostor.close(resolve));
+      }
+    });
+  });
+
   it('refuses to turn the admin login into the read-only one', () => {
     const grant = spawnSync('node', ['src/cli/grant-readonly.ts'], {
       env: { PATH: environment.PATH, DATABASE_URL: config.DATABASE_URL, MCP_DATABASE_URL: config.DATABASE_URL },
@@ -872,7 +1179,12 @@ describe('a login that could reach a write path another way', () => {
   const reader = createDb(mcpDatabaseUrl);
   afterAll(() => reader.destroy());
   const regrant = () =>
-    grantReadOnly(admin, { role: 'mcp_reader', password: 'reader-secret', statementTimeoutMs: 5_000 });
+    grantReadOnly(admin, {
+      role: 'mcp_reader',
+      password: 'reader-secret',
+      statementTimeoutMs: 5_000,
+      hardenPublicPrivileges: true,
+    });
   const run = async (statements: string[]) => {
     for (const statement of statements) await sql.raw(statement).execute(admin);
   };
@@ -892,9 +1204,11 @@ describe('a login that could reach a write path another way', () => {
       sql`UPDATE bets SET stake = stake + 1 WHERE bet_id = 'bet-1'`.execute(session);
     try {
       await scoring.settle(settled());
-      const started = spawnSync('node', ['src/cli/mcp.ts'], { env: environment, encoding: 'utf8', input: '' });
-      expect(started.stderr).toContain('is not read-only: it is a member of the role mcp_side_writer');
-      expect(started.status).toBe(1);
+      const started = await startServer();
+      expect(JSON.parse(await failure('inspect_bet', { betId: 'bet-1' }, started))).toMatchObject({
+        error: { code: 'database_login_not_read_only' },
+      });
+      expect(started.stderr()).toContain('is not read-only: it is a member of the role mcp_side_writer');
 
       await regrant();
       expect(await findWriteAccess(reader)).toEqual([]);
@@ -911,6 +1225,58 @@ describe('a login that could reach a write path another way', () => {
     } finally {
       await run(dropSideRoles);
     }
+  });
+
+  it('is judged by the login of the session, whatever role the connection switches to', async () => {
+    const withOptions = (url: string, options: string) => {
+      const changed = new URL(url);
+      changed.searchParams.set('options', options);
+      return changed.href;
+    };
+    const writerUrl = mcpDatabaseUrl.replace('mcp_reader:reader-secret', 'mcp_writer:writer-secret');
+    await run([
+      'DROP ROLE IF EXISTS mcp_writer',
+      `CREATE ROLE mcp_writer LOGIN PASSWORD 'writer-secret'`,
+      'GRANT INSERT ON bets TO mcp_writer',
+      'GRANT mcp_reader TO mcp_writer',
+    ]);
+    const identity = sql<{ acts: string; login: string }>`SELECT current_user AS acts, session_user AS login`;
+    const superuser = createDb(withOptions(config.DATABASE_URL, '-c role=mcp_reader'));
+    const writer = createDb(withOptions(writerUrl, '-c role=mcp_reader'));
+    try {
+      expect((await identity.execute(superuser)).rows).toEqual([{ acts: 'mcp_reader', login: 'postgres' }]);
+      expect(await findWriteAccess(superuser)).toEqual(['it is a superuser']);
+      // And the server itself, with that URL.
+      const started = await startServer({
+        ...environment,
+        MCP_DATABASE_URL: withOptions(config.DATABASE_URL, '-c role=mcp_reader'),
+      });
+      expect(JSON.parse(await failure('inspect_bet', { betId: 'bet-1' }, started))).toMatchObject({
+        error: { code: 'database_login_not_read_only' },
+      });
+
+      expect((await identity.execute(writer)).rows).toEqual([{ acts: 'mcp_reader', login: 'mcp_writer' }]);
+      expect(await findWriteAccess(writer)).toEqual([
+        'its connection acts as the role mcp_reader, and the login mcp_writer is what counts',
+        'it is a member of the role mcp_reader',
+        'it can write public.bets',
+      ]);
+
+      // The same switch as a setting of the login, without anything in the URL.
+      await run([`ALTER ROLE mcp_writer SET role = 'mcp_reader'`]);
+      const bySetting = createDb(writerUrl);
+      try {
+        expect((await identity.execute(bySetting)).rows).toEqual([{ acts: 'mcp_reader', login: 'mcp_writer' }]);
+        expect(await findWriteAccess(bySetting)).toContain('it can write public.bets');
+      } finally {
+        await bySetting.destroy();
+      }
+    } finally {
+      await superuser.destroy();
+      await writer.destroy();
+      await run(['DROP OWNED BY mcp_writer', 'DROP ROLE mcp_writer']);
+    }
+    expect(await findWriteAccess(reader)).toEqual([]);
   });
 
   // [what was done to the login or around it, what the check says, how to undo it, whether the grant repairs it]
@@ -981,8 +1347,84 @@ describe('a login that could reach a write path another way', () => {
     [
       'the owner of a table',
       ['CREATE TABLE mcp_side_table (id int)', 'ALTER TABLE mcp_side_table OWNER TO mcp_reader'],
-      /^it owns the relation public.mcp_side_table$/,
+      /^it owns the table public.mcp_side_table$/,
       ['DROP TABLE mcp_side_table'],
+      false,
+    ],
+    [
+      'the owner of an enumerated type',
+      [`CREATE TYPE mcp_side_kind AS ENUM ('a')`, 'ALTER TYPE mcp_side_kind OWNER TO mcp_reader'],
+      /^it owns the type public.mcp_side_kind$/,
+      ['DROP TYPE mcp_side_kind'],
+      false,
+    ],
+    [
+      'the owner of a domain',
+      ['CREATE DOMAIN mcp_side_amount AS numeric', 'ALTER DOMAIN mcp_side_amount OWNER TO mcp_reader'],
+      /^it owns the type public.mcp_side_amount$/,
+      ['DROP DOMAIN mcp_side_amount'],
+      false,
+    ],
+    [
+      'the owner of a range type',
+      ['CREATE TYPE mcp_side_range AS RANGE (subtype = numeric)', 'ALTER TYPE mcp_side_range OWNER TO mcp_reader'],
+      /^it owns the type public.mcp_side_range$/,
+      ['DROP TYPE mcp_side_range'],
+      false,
+    ],
+    [
+      'the owner of a composite type',
+      ['CREATE TYPE mcp_side_pair AS (a int, b int)', 'ALTER TYPE mcp_side_pair OWNER TO mcp_reader'],
+      /^it owns the type public.mcp_side_pair$/,
+      ['DROP TYPE mcp_side_pair'],
+      false,
+    ],
+    [
+      'the owner of a collation',
+      [`CREATE COLLATION mcp_side_collation (locale = 'C')`, 'ALTER COLLATION mcp_side_collation OWNER TO mcp_reader'],
+      /^it owns the collation public.mcp_side_collation$/,
+      ['DROP COLLATION mcp_side_collation'],
+      false,
+    ],
+    [
+      'the owner of a publication',
+      ['CREATE PUBLICATION mcp_side_publication', 'ALTER PUBLICATION mcp_side_publication OWNER TO mcp_reader'],
+      /^it owns the publication mcp_side_publication$/,
+      ['DROP PUBLICATION mcp_side_publication'],
+      false,
+    ],
+    [
+      'the owner of a text search dictionary',
+      [
+        'CREATE TEXT SEARCH DICTIONARY mcp_side_dictionary (TEMPLATE = simple)',
+        'ALTER TEXT SEARCH DICTIONARY mcp_side_dictionary OWNER TO mcp_reader',
+      ],
+      /^it owns the text search dictionary public.mcp_side_dictionary$/,
+      ['DROP TEXT SEARCH DICTIONARY mcp_side_dictionary'],
+      false,
+    ],
+    [
+      'the owner of a large object',
+      [`SELECT lo_create(424242)`, 'ALTER LARGE OBJECT 424242 OWNER TO mcp_reader'],
+      /^it owns the large object 424242$/,
+      ['SELECT lo_unlink(424242)'],
+      false,
+    ],
+    [
+      'the owner of another database',
+      ['CREATE DATABASE mcp_side_database OWNER mcp_reader'],
+      /^it owns the database mcp_side_database$/,
+      ['DROP DATABASE mcp_side_database'],
+      false,
+    ],
+    [
+      'the owner of a function, named once with its arguments',
+      [
+        `CREATE FUNCTION mcp_side_twice(n int) RETURNS int LANGUAGE sql AS 'SELECT n * 2'`,
+        'ALTER FUNCTION mcp_side_twice OWNER TO mcp_reader',
+      ],
+      /^it owns the function public.mcp_side_twice\(integer\)$/,
+      ['DROP FUNCTION mcp_side_twice'],
       false,
     ],
     [
@@ -1094,11 +1536,65 @@ describe('a login that could reach a write path another way', () => {
   });
 });
 
+describe('privileges that everyone has', () => {
+  const reader = createDb(mcpDatabaseUrl);
+  afterAll(() => reader.destroy());
+  const login = { role: 'mcp_reader', password: 'reader-secret', statementTimeoutMs: 5_000 };
+  const everyone = async () => {
+    const { rows } = await sql<{ temporary: boolean; create: boolean }>`
+      SELECT has_database_privilege('public', current_database(), 'TEMPORARY') AS temporary,
+             has_schema_privilege('public', 'public', 'CREATE') AS create
+    `.execute(admin);
+    return rows[0];
+  };
+  const refusal = (reason: string) =>
+    new RegExp(
+      `^Error: Everyone \\(PUBLIC\\) can ${reason}, and so could the login "mcp_reader"\\. Nothing was changed\\..*--harden-public-privileges`,
+    );
+
+  it('are left alone without --harden-public-privileges, and the grant fails with what to do', async () => {
+    // What PostgreSQL gives everyone in a new database, and what it gave in the schema before version 15.
+    await sql`GRANT TEMPORARY ON DATABASE postgres TO PUBLIC`.execute(admin);
+    try {
+      await expect(grantReadOnly(admin, login).catch(String)).resolves.toMatch(
+        refusal('create temporary tables in the database "postgres"'),
+      );
+      expect(await everyone()).toEqual({ temporary: true, create: false });
+
+      await sql`GRANT CREATE ON SCHEMA public TO PUBLIC`.execute(admin);
+      await expect(grantReadOnly(admin, { ...login, hardenPublicPrivileges: false }).catch(String)).resolves.toMatch(
+        refusal('create temporary tables in the database "postgres" and create objects in the schema "public"'),
+      );
+      expect(await everyone()).toEqual({ temporary: true, create: true });
+      // Rolled back as a whole: the login is what it was, with the privileges of everyone.
+      expect(await findWriteAccess(reader)).toEqual([
+        'it can create temporary tables in the database',
+        'it can create objects in the schema public',
+      ]);
+
+      await grantReadOnly(admin, { ...login, hardenPublicPrivileges: true });
+      expect(await everyone()).toEqual({ temporary: false, create: false });
+      expect(await findWriteAccess(reader)).toEqual([]);
+      // Nothing is left to take from everyone, so the flag is not needed again.
+      await grantReadOnly(admin, login);
+      expect(await findWriteAccess(reader)).toEqual([]);
+    } finally {
+      await sql`REVOKE TEMPORARY ON DATABASE postgres FROM PUBLIC`.execute(admin);
+      await sql`REVOKE CREATE ON SCHEMA public FROM PUBLIC`.execute(admin);
+    }
+  });
+});
+
 describe('default privileges', () => {
   const reader = createDb(mcpDatabaseUrl);
   afterAll(() => reader.destroy());
   const regrant = () =>
-    grantReadOnly(admin, { role: 'mcp_reader', password: 'reader-secret', statementTimeoutMs: 5_000 });
+    grantReadOnly(admin, {
+      role: 'mcp_reader',
+      password: 'reader-secret',
+      statementTimeoutMs: 5_000,
+      hardenPublicPrivileges: true,
+    });
 
   it('do not let the login write a table that is created after the grant', async () => {
     await sql`ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA public GRANT INSERT ON TABLES TO mcp_reader`.execute(
@@ -1298,10 +1794,10 @@ describe('a result that cannot be made small enough', () => {
       name: 'explain_player_score',
       arguments: { playerId: 'polyglot', limit: 100 },
     });
-    expect(Buffer.byteLength(text(result))).toBeLessThanOrEqual(64 * 1024);
+    expect(resultBytes(result)).toBeLessThanOrEqual(64 * 1024);
     const explained = z.looseObject({ byCurrency: z.array(z.unknown()) }).parse(result.structuredContent);
     expect(explained.byCurrency.length).toBeLessThanOrEqual(100);
-    expect(explained.byCurrency.length).toBeGreaterThan(30);
+    expect(explained.byCurrency.length).toBeGreaterThan(15);
     expect(explained).toMatchObject({ currencyCount: 300, activeWinCount: 300, truncated: true });
 
     const few = await call('explain_player_score', { playerId: 'polyglot', limit: 2 });
@@ -1340,6 +1836,22 @@ describe('a result that cannot be made small enough', () => {
     `.execute(admin);
     expect(JSON.parse(await failure('inspect_bet', { betId: 'huge' }))).toEqual(tooLarge);
     expect(await call('inspect_bet', { betId: 'bet-1' })).toMatchObject({ state: 'not_found' });
+  });
+
+  it('counts the whole result, in which the data stands twice, and not the data alone', async () => {
+    // 20,000 quotation marks are 40 KB as JSON, below the limit, and 120 KB as escaped text plus structured content.
+    await sql`
+      INSERT INTO bets (bet_id, player_id, currency, stake, win_amount, rate_applied, win_usd, status, settled_at,
+                        payload_hash)
+      VALUES ('quoted', 'alice', repeat('"', 20000), 1, 2, 1.5, 3, 'settled', ${at(0)}::timestamptz, 'hash'),
+             ('fits', 'alice', repeat('"', 10300), 1, 2, 1.5, 3, 'settled', ${at(0)}::timestamptz, 'hash')
+    `.execute(admin);
+    expect(JSON.parse(await failure('inspect_bet', { betId: 'quoted' }))).toEqual(tooLarge);
+
+    const result = await server.client.callTool({ name: 'inspect_bet', arguments: { betId: 'fits' } });
+    expect(result.isError ?? false).toBe(false);
+    expect(resultBytes(result)).toBeGreaterThan(60 * 1024);
+    expect(resultBytes(result)).toBeLessThanOrEqual(64 * 1024);
   });
 });
 
@@ -1399,6 +1911,32 @@ describe('an answer of the management API that does not describe the queue', () 
       });
     }
   });
+});
+
+describe('a management API that stops in the middle of its answer', () => {
+  // The headers and the start of the body arrive, the rest never does.
+  const broker = createHttpServer((_, response) => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.write('{"name":');
+  });
+  afterAll(() => {
+    broker.closeAllConnections();
+    return new Promise((resolve) => broker.close(resolve));
+  });
+
+  it('is a timeout, like one that never answers', async () => {
+    await new Promise((resolve) => broker.listen(0, '127.0.0.1', () => resolve(undefined)));
+    const address = broker.address();
+    if (address === null || typeof address === 'string') throw new Error('no port');
+    const api = managementApi(`http://user:pass@127.0.0.1:${address.port}`, '/');
+    const reason = (failed: unknown) => (failed instanceof ManagementError ? failed.reason : failed);
+    // Both places that read a body, at the same time: each waits for the request timeout.
+    const [queue, user] = await Promise.all([
+      observeQueue(api, 'any').catch(reason),
+      ensureMonitoringOnly(api).catch(reason),
+    ]);
+    expect({ queue, user }).toEqual({ queue: 'timeout', user: 'timeout' });
+  }, 15_000);
 });
 
 describe('a RabbitMQ user that is more than a reader of queue numbers', () => {

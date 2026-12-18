@@ -25,7 +25,7 @@ const Output = z.object({
   consistent: z.boolean().describe('Totals and change times agree, or both sides have nothing.'),
   points: z.string().describe('FLOOR of the projected total: what the leaderboard shows. "0" without a row.'),
   fractionalRemainderUsd: z.string().describe('What the projected total has above its points. It is kept.'),
-  rank: z.number().int().nullable(),
+  rank: z.number().int().nullable().describe('Position by the projected totals, as the leaderboard shows it.'),
   rankReason: z
     .enum(['below_one_point', 'no_score'])
     .nullable()
@@ -56,13 +56,16 @@ export function registerExplainPlayerScore(server: McpServer, database: ReadOnly
     {
       title: 'Explain the score of a player',
       description:
-        'Shows how the current score of one player follows from the stored bets, in one database snapshot. The ' +
-        'score is the exact sum of the USD wins of the active winning bets: settled, not rolled back, win above ' +
-        '0. `points` is that sum rounded down, and the fraction is kept for later bets. `rank` is the position on ' +
-        'the leaderboard, by the same query; players are ranked from 1 full point, so `rank` can be null. ' +
-        '`consistent` compares the projection with the bets by the rule of the reconciliation. Lost bets are only ' +
-        'counted, and a rollback whose bet has not arrived has no player and appears nowhere here. Bets outside ' +
-        'the tournament window are not stored. Amounts are exact decimal strings; times are UTC with ' +
+        'Shows the score of one player from both sides, in one database snapshot, without assuming that they ' +
+        'agree. `expectedTotalUsd` is the exact sum of the USD wins of the active winning bets in `bets`: settled, ' +
+        'not rolled back, win above 0. `projectedTotalUsd` is what the leaderboard projection `player_scores` ' +
+        'stores. `consistent` compares the two, and their change times, by the rule of the reconciliation. ' +
+        '`points`, `fractionalRemainderUsd` and `rank` describe the projection, because the leaderboard reads it: ' +
+        'when `consistent` is false they are what the leaderboard shows and not what the bets give. `points` is ' +
+        'the projected total rounded down, and the fraction is kept for later bets. `rank` comes from the query ' +
+        'of the leaderboard; players are ranked from 1 full point, so it can be null. Lost bets are only counted, ' +
+        'and a rollback that is stored without settlement details has no player and appears nowhere here. Bets ' +
+        'outside the tournament window are not stored. Amounts are exact decimal strings; times are UTC with ' +
         'microseconds. The lists are limited and the counts are exact. Read-only.',
       input: Input,
       output: Output,

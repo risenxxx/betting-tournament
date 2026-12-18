@@ -71,7 +71,7 @@ done
 docker compose exec -T app node dist/cli/reconcile.js
 
 # The logins of the diagnostic MCP server. The app does not depend on the service that creates them, so
-# `up app` has not started it; running it again is safe.
+# `up app` has not started it; running it again is safe. It passes --harden-public-privileges.
 docker compose run --rm -T grant-readonly
 
 # The development logins of docker-compose.yml.

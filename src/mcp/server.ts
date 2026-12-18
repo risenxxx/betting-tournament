@@ -1,19 +1,12 @@
 import { McpServer } from '@modelcontextprotocol/server';
-import type { ReadOnlyDatabase } from './database.ts';
-import type { ManagementApi } from './rabbit-management.ts';
+import type { Connections } from './database.ts';
 import { registerCheckScoresConsistency } from './tools/check-scores-consistency.ts';
 import { registerExplainPlayerScore } from './tools/explain-player-score.ts';
 import { registerGetQueueHealth } from './tools/get-queue-health.ts';
 import { registerInspectBet } from './tools/inspect-bet.ts';
 
-export interface Dependencies {
-  database: ReadOnlyDatabase;
-  /** Undefined without `MCP_RABBITMQ_MANAGEMENT_URL`. */
-  rabbit: ManagementApi | undefined;
-}
-
 /** Four tools that read. There is no tool that writes, runs SQL or a command, or returns a credential. */
-export function createServer({ database, rabbit }: Dependencies): McpServer {
+export function createServer({ database, broker }: Connections): McpServer {
   const server = new McpServer(
     { name: 'tournament-diagnostics', version: '1.0.0' },
     {
@@ -26,6 +19,6 @@ export function createServer({ database, rabbit }: Dependencies): McpServer {
   registerCheckScoresConsistency(server, database);
   registerInspectBet(server, database);
   registerExplainPlayerScore(server, database);
-  registerGetQueueHealth(server, rabbit);
+  registerGetQueueHealth(server, broker);
   return server;
 }

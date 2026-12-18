@@ -5,6 +5,11 @@ export interface ReadOnlyLogin {
   role: string;
   password: string;
   statementTimeoutMs: number;
+  /**
+   * Also revoke TEMPORARY on the database and CREATE on the schema from PUBLIC. That changes every login of the
+   * database, so it happens only on request. Without it, such a privilege of PUBLIC makes the command fail.
+   */
+  hardenPublicPrivileges?: boolean;
 }
 
 /**
@@ -14,6 +19,7 @@ export interface ReadOnlyLogin {
  * What belongs to the login is taken away and granted again: attributes, memberships in other roles and privileges.
  * What makes it a writer without belonging to it is not touched, because other logins may depend on it: a privilege
  * of PUBLIC, the ownership of an object, a SECURITY DEFINER function. Then the command fails and names the reason.
+ * The one exception is on request, `hardenPublicPrivileges`.
  *
  * The grants are the boundary. The role defaults at the end only help a client that forgets its own settings,
  * because a role may change its own defaults for a session.
@@ -80,10 +86,34 @@ export async function grantReadOnly(admin: Db, login: ReadOnlyLogin): Promise<vo
       }
     }
 
-    // PostgreSQL gives everyone TEMPORARY on a database. CREATE on the schema is not given since version 15; revoking
-    // it keeps that true for a database that was upgraded from an older one.
-    await run('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', database);
-    await run('REVOKE CREATE ON SCHEMA %I FROM PUBLIC', schema);
+    // PostgreSQL gives everyone TEMPORARY on a database, and gave CREATE on the schema `public` before version 15.
+    // The login would have both through PUBLIC, and other applications of the database may rely on them, so they
+    // are revoked only on request.
+    const { rows: everyone } = await sql<{ temporary: boolean; create: boolean }>`
+      SELECT has_database_privilege('public', ${database}, 'TEMPORARY') AS temporary,
+             has_schema_privilege('public', ${schema}, 'CREATE') AS create
+    `.execute(trx);
+    const temporary = everyone[0]?.temporary ?? true;
+    const create = everyone[0]?.create ?? true;
+    if (login.hardenPublicPrivileges) {
+      if (temporary) await run('REVOKE TEMPORARY ON DATABASE %I FROM PUBLIC', database);
+      if (create) await run('REVOKE CREATE ON SCHEMA %I FROM PUBLIC', schema);
+    } else if (temporary || create) {
+      const can = [
+        ...(temporary ? [`create temporary tables in the database "${database}"`] : []),
+        ...(create ? [`create objects in the schema "${schema}"`] : []),
+      ].join(' and ');
+      const privileges = [
+        ...(temporary ? [`TEMPORARY ON DATABASE "${database}"`] : []),
+        ...(create ? [`CREATE ON SCHEMA "${schema}"`] : []),
+      ].join(' and ');
+      throw new Error(
+        `Everyone (PUBLIC) can ${can}, and so could the login "${role}". Nothing was changed. ` +
+          `Run the command again with --harden-public-privileges to revoke ${privileges} from PUBLIC. ` +
+          'That takes the privilege from every login of this database that has it only through PUBLIC, so grant it ' +
+          'first to the roles that need it. Or revoke it yourself and run the command again without the flag.',
+      );
+    }
 
     // Start from nothing, so that a wider grant from an earlier run or by hand does not survive. Revoking a table
     // privilege also revokes it from the columns.
@@ -114,6 +144,8 @@ export async function grantReadOnly(admin: Db, login: ReadOnlyLogin): Promise<vo
 }
 
 interface WriteAccess {
+  login: string;
+  actingAs: string | null;
   attributes: string[];
   memberships: string[];
   owned: string[];
@@ -127,12 +159,13 @@ interface WriteAccess {
 
 /**
  * Every way in which a login could change this database, as far as the catalogs of PostgreSQL show it. Empty for a
- * login made by `grantReadOnly`. Without `role`, the login of the connection.
+ * login made by `grantReadOnly`. Without `role`, the login of the connection: `session_user`, whatever role the
+ * connection was switched to, and such a switch is itself a reason to refuse.
  *
  * A membership in any role counts whatever its options are: `has_table_privilege` only sees what is inherited, and
  * `SET ROLE` reaches the rest. That covers the predefined roles such as `pg_write_all_data`. Objects of every schema
- * count, with privileges of PUBLIC and of single columns. Owning an object counts by itself, because an owner can
- * grant itself what was revoked.
+ * count, with privileges of PUBLIC and of single columns. Owning an object of any kind counts by itself, in this
+ * database or shared by the cluster: an owner can grant itself what was revoked, and can drop the object.
  *
  * Tables: every privilege but SELECT counts. REFERENCES and TRIGGER change how a table behaves for its writers, and
  * MAINTAIN refreshes a materialized view, which changes stored data. Default privileges count when they would give
@@ -148,9 +181,13 @@ interface WriteAccess {
 export async function findWriteAccess(db: Db, role?: string): Promise<string[]> {
   const { rows } = await sql<WriteAccess>`
     WITH login AS (
-      SELECT oid, rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls
+      -- The login of the session, not current_user: a "role" setting in the connection options or of the login
+      -- changes current_user, and the session can go back to its login with RESET ROLE.
+      SELECT oid, rolname, rolsuper, rolcreaterole, rolcreatedb, rolreplication, rolbypassrls,
+             CASE WHEN ${role ?? null}::text IS NULL AND current_user <> session_user THEN current_user::text END
+               AS acting_as
       FROM pg_roles
-      WHERE rolname = COALESCE(${role ?? null}, current_user)
+      WHERE rolname = COALESCE(${role ?? null}, session_user)
     ),
     relations AS (
       SELECT c.oid, c.relkind, format('%s.%s', n.nspname, c.relname) AS name
@@ -159,6 +196,8 @@ export async function findWriteAccess(db: Db, role?: string): Promise<string[]> 
       WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'
     )
     SELECT
+      login.rolname::text AS login,
+      login.acting_as AS "actingAs",
       ARRAY(
         SELECT attribute
         FROM (VALUES
@@ -177,19 +216,16 @@ export async function findWriteAccess(db: Db, role?: string): Promise<string[]> 
         WHERE m.member = login.oid
         ORDER BY 1
       ) AS memberships,
-      -- An owner can grant itself everything again, whatever has_table_privilege says now.
+      -- An owner can grant itself everything again, whatever has_table_privilege says now, and can drop the object.
+      -- PostgreSQL records every owner here, for DROP OWNED: relations, functions, types, schemas, collations,
+      -- operators, text search objects, publications, large objects and the rest, and databases and tablespaces
+      -- under dbid 0. The row type and the array type of a relation follow the relation and have no row of their own.
       ARRAY(
-        SELECT 'the database' WHERE (SELECT datdba FROM pg_database WHERE datname = current_database()) = login.oid
-        UNION ALL
-        SELECT format('the schema %s', n.nspname) FROM pg_namespace n WHERE n.nspowner = login.oid
-        UNION ALL
-        SELECT format('the relation %s.%s', n.nspname, c.relname)
-        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        WHERE c.relowner = login.oid AND n.nspname !~ '^pg_'
-        UNION ALL
-        SELECT format('the function %s.%s', n.nspname, p.proname)
-        FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-        WHERE p.proowner = login.oid
+        SELECT format('the %s %s', object.type, object.identity)
+        FROM pg_shdepend owned
+        CROSS JOIN LATERAL pg_identify_object(owned.classid, owned.objid, owned.objsubid) AS object
+        WHERE owned.refclassid = 'pg_authid'::regclass AND owned.refobjid = login.oid AND owned.deptype = 'o'
+          AND owned.dbid IN (0, (SELECT oid FROM pg_database WHERE datname = current_database()))
         ORDER BY 1
       ) AS owned,
       ARRAY(
@@ -260,6 +296,9 @@ export async function findWriteAccess(db: Db, role?: string): Promise<string[]> 
   // A superuser passes every other check too, and the list would name every object.
   if (access.attributes.includes('SUPERUSER')) return ['it is a superuser'];
   return [
+    ...(access.actingAs === null
+      ? []
+      : [`its connection acts as the role ${access.actingAs}, and the login ${access.login} is what counts`]),
     ...access.attributes.map((attribute) => `it has the attribute ${attribute}`),
     ...access.memberships.map((granted) => `it is a member of the role ${granted}`),
     ...access.owned.map((object) => `it owns ${object}`),

@@ -10,7 +10,7 @@
     "produce": "node --env-file-if-exists=.env src/cli/produce.ts",
     "reconcile": "node --env-file-if-exists=.env src/cli/reconcile.ts",
     "grant-readonly": "node --env-file-if-exists=.env --env-file-if-exists=.env.mcp src/cli/grant-readonly.ts",
-    "mcp": "node --env-file-if-exists=.env.mcp src/cli/mcp.ts",
+    "mcp": "node src/cli/mcp.ts",
     "lint": "oxlint --deny-warnings && prettier --check .",
     "format": "prettier --write .",
     "typecheck": "tsc --noEmit",

@@ -30,10 +30,10 @@ services:
       postgres: { condition: service_healthy }
 
   # Creates the read-only logins of the diagnostic MCP server, see `pnpm mcp`. Safe to run again. The app does not
-  # need it.
+  # need it. This database serves only the tournament, so what PostgreSQL gives everyone is revoked too.
   grant-readonly:
     <<: *app
-    command: ['node', 'dist/cli/grant-readonly.js']
+    command: ['node', 'dist/cli/grant-readonly.js', '--harden-public-privileges']
     environment:
       DATABASE_URL: postgres://tournament:tournament@postgres:5432/tournament
       RABBITMQ_MANAGEMENT_URL: http://tournament:tournament@rabbitmq:15672

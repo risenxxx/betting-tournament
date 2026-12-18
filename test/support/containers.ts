@@ -51,8 +51,9 @@ export default async function setup(project: TestProject): Promise<() => Promise
   const db = createDb(databaseUrl);
   await migrateToLatest(db);
   await db.destroy();
-  // As an operator does it: the real CLI, after the migrations.
-  await promisify(execFile)('node', ['src/cli/grant-readonly.ts'], {
+  // As an operator does it: the real CLI, after the migrations. This database has no other application, so what
+  // PostgreSQL gives everyone is revoked.
+  await promisify(execFile)('node', ['src/cli/grant-readonly.ts', '--harden-public-privileges'], {
     env: {
       PATH: process.env['PATH'],
       DATABASE_URL: databaseUrl,

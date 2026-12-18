@@ -31,6 +31,7 @@ if [ "$(query 'SELECT COUNT(*) FROM bets')" != 0 ]; then
 fi
 
 # The read-only logins of the MCP server. `up app` has not started this service; running it again is safe.
+# The service passes --harden-public-privileges: this database serves only the tournament.
 docker compose run --rm -T grant-readonly
 
 docker compose exec -T app node dist/cli/produce.js normal
@@ -57,7 +58,11 @@ cat <<EOF2
 The score of $player in player_scores was changed from $before to $after. His bet is unchanged.
 
 Give this to the agent, for example with: claude --agent tournament-investigator
-(the MCP server needs .env.mcp: cp .env.mcp.example .env.mcp)
+
+The MCP server needs .env.mcp in the project directory: cp .env.mcp.example .env.mcp
+It reads the file at every tool call, so you can create it now, also while the client runs.
+A tool that answers "not_configured" means that the file is still missing. If the server
+does not run at all, reconnect it in the client (in Claude Code: /mcp).
 
   Player $player reports that a winning bet of EUR 20 with the id $bet_id
   was processed, but his leaderboard score did not increase. Investigate the discrepancy

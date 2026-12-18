@@ -1,7 +1,7 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { PlayerId } from '../../events.ts';
-import { OverPrivilegedError } from '../database.ts';
+import { ConfigurationError, OverPrivilegedError } from '../database.ts';
 
 /** The ids of bets and players follow the same rule in events. */
 export const Id = PlayerId;
@@ -16,10 +16,15 @@ export const Limit = z
   .default(DEFAULT_LIMIT)
   .describe(`The largest number of rows in each list: 1-${MAX_LIMIT}, ${DEFAULT_LIMIT} by default.`);
 
-/** Of the JSON of one result. */
+/**
+ * Of the JSON of one complete tool result. The data is in it twice, as text and as structured content, and the text
+ * is escaped once more, so the data alone gets less than half of this.
+ */
 export const MAX_RESPONSE_BYTES = 64 * 1024;
 
 export type ErrorCode =
+  | 'not_configured'
+  | 'invalid_configuration'
   | 'database_unavailable'
   | 'database_login_not_read_only'
   | 'database_access_denied'
@@ -28,6 +33,13 @@ export type ErrorCode =
   | 'internal_error';
 
 const MESSAGES: Record<ErrorCode, string> = {
+  not_configured:
+    'The diagnostic server has no PostgreSQL login: MCP_DATABASE_URL is not set. Copy .env.mcp.example to ' +
+    '.env.mcp in the project directory, or set the variable in the client. The file is read again at the next ' +
+    'call, without a restart. This is about the setup and says nothing about the tournament data.',
+  invalid_configuration:
+    'A setting of the diagnostic server is not valid; its log on stderr names it. Correct .env.mcp or the ' +
+    'variables of the client. The file is read again at the next call. Nothing was read.',
   database_unavailable: 'PostgreSQL cannot be reached with the configured login. Nothing was read.',
   database_login_not_read_only: 'The configured PostgreSQL login can write, so the server refuses to use it.',
   database_access_denied: 'The configured PostgreSQL login may not read the tournament tables.',
@@ -45,6 +57,7 @@ class ResponseTooLargeError extends Error {}
 
 function errorCode(error: unknown): ErrorCode {
   if (error instanceof ResponseTooLargeError) return 'response_too_large';
+  if (error instanceof ConfigurationError) return error.reason;
   if (error instanceof OverPrivilegedError) return 'database_login_not_read_only';
   if (error instanceof AggregateError) return errorCode(error.errors[0]);
   if (!(error instanceof Error)) return 'internal_error';
@@ -70,20 +83,25 @@ function failure(tool: string, error: unknown) {
   return { isError: true as const, content: [{ type: 'text' as const, text }] };
 }
 
-function byteLength(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value));
+/** What the client receives: the same JSON as text, for clients that read only that, and as structured content. */
+export function toolResult<T>(output: T) {
+  return { content: [{ type: 'text' as const, text: JSON.stringify(output) }], structuredContent: output };
+}
+
+function resultBytes(output: unknown): number {
+  return Buffer.byteLength(JSON.stringify(toolResult(output)));
 }
 
 /**
- * Shortens the lists from their ends, the longest one first, until the JSON fits, and sets `truncated` if it did.
- * The counts next to the lists stay exact.
+ * Shortens the lists from their ends, the longest one first, until the complete tool result fits, and sets
+ * `truncated` if it did. The counts next to the lists stay exact.
  */
 export function fitResponse<T extends { truncated: boolean }>(
   output: T,
   lists: unknown[][],
   maxBytes = MAX_RESPONSE_BYTES,
 ): T {
-  while (byteLength(output) > maxBytes) {
+  while (resultBytes(output) > maxBytes) {
     const longest = lists.reduce((a, b) => (b.length > a.length ? b : a));
     if (longest.length === 0) break;
     longest.pop();
@@ -115,9 +133,11 @@ export function registerReadOnlyTool<Input, Output extends Record<string, unknow
     },
     async (input: Input) => {
       try {
-        const output = await run(input);
-        if (byteLength(output) > MAX_RESPONSE_BYTES) throw new ResponseTooLargeError(`${name}: answer above the limit`);
-        return { content: [{ type: 'text' as const, text: JSON.stringify(output) }], structuredContent: output };
+        const result = toolResult(await run(input));
+        if (Buffer.byteLength(JSON.stringify(result)) > MAX_RESPONSE_BYTES) {
+          throw new ResponseTooLargeError(`${name}: answer above the limit`);
+        }
+        return result;
       } catch (error) {
         return failure(name, error);
       }
