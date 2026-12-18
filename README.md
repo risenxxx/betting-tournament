@@ -39,6 +39,24 @@ repeat the last command.
 This starts PostgreSQL and RabbitMQ, applies the migrations, starts the app on port 3000 and publishes a few events. The
 RabbitMQ UI is at http://localhost:15672 (`tournament` / `tournament`).
 
+The default tournament window is `1970-01-01T00:00:00Z` to `2100-01-01T00:00:00Z`: the start is included, the end is not. It is
+wide on purpose, so that the events of any other producer count, with past, current and near-future times in `settledAt`. A bet outside the window is
+acknowledged and ignored as `out_of_window`.
+
+The window is a setting of the deployment, `TOURNAMENT_START` and `TOURNAMENT_END`. The database keeps the window of its first
+start, so changing it needs a new database: see [Where the settings are](#where-the-settings-are) and
+[Starting the next tournament](#starting-the-next-tournament).
+
+Volumes of an older checkout hold the window `2026-12-01` to `2027-12-01`. The database refuses another one by design, so the
+app does not start:
+
+```
+This database belongs to the tournament 2026-12-01T00:00:00.000Z - 2027-12-01T00:00:00.000Z, but 1970-01-01T00:00:00.000Z - 2100-01-01T00:00:00.000Z is configured
+```
+
+If the volumes hold demo data only, delete them with `docker compose down --volumes` and start again. Otherwise keep the old
+dates in both `docker-compose.yml` and `.env`.
+
 ## Example messages
 
 Exchange `bets` (topic). The routing key is the event type.
@@ -163,7 +181,8 @@ new currency can be added at any time and is fixed from then on.
 - `producer.test.ts`: bet ids of a producer run.
 - `guard.test.ts`: the hook that blocks force pushes by coding agents.
 
-`scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API. CI runs all of this, with a minimum mutation
+`scripts/smoke-test.sh` checks a fresh compose stack from the producer to the API. It also publishes one event as another
+producer would, through the HTTP API of RabbitMQ and with a `settledAt` of 2020. CI runs all of this, with a minimum mutation
 score of 95% for `src/scoring`.
 
 ### Performance

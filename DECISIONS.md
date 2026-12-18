@@ -116,6 +116,22 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
   checked.
 - **Source:** agent proposal.
 
+### 29. What is the default tournament window?
+
+- **Decision:** `docker-compose.yml` and `.env.example` set `TOURNAMENT_START=1970-01-01T00:00:00Z` and
+  `TOURNAMENT_END=2100-01-01T00:00:00Z`. The application itself has no default: both settings stay required, and the rules of
+  entries 5 and 22 are unchanged.
+- **Why:** the assignment names no dates. With the former default, December 2026 to December 2027, a valid event of a reviewer's
+  own producer with an earlier `settledAt` was acknowledged and ignored, and nothing but a log line showed it. The bundled producer
+  hid this, because it uses `TOURNAMENT_START` as the time of its events.
+- **Alternatives:** a default in the code, which would let a real deployment start without dates; a window around the current
+  date, which still ignores older events.
+- **Consequences:** the demo shows `out_of_window` only for times before 1970 or from 2100 on, unless a narrower window is set. A real tournament sets its own dates. Narrowing
+  or otherwise changing the window later needs a new database (entry 22), and so does a start on volumes that recorded the former
+  default. A test
+  compares the two files, and the compose smoke test publishes an event with a `settledAt` of 2020.
+- **Source:** engineer.
+
 ## Idempotency
 
 ### 6. How is an event counted exactly once?

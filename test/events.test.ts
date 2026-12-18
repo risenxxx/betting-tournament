@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { Env } from '../src/config.ts';
 import { BetSettled, parseBetEvent, payloadHash, RejectedEventError } from '../src/events.ts';
@@ -122,6 +123,21 @@ describe('configuration', () => {
     'accepts USD_RATES %s',
     (USD_RATES) => {
       expect(Env.safeParse({ ...env, USD_RATES }).success).toBe(true);
+    },
+  );
+
+  // The containers read docker-compose.yml, the pnpm commands on the host read .env. With different windows the
+  // database would refuse one of them (DECISIONS 22, 29).
+  it.each(['TOURNAMENT_START', 'TOURNAMENT_END'])(
+    'has the same default %s in .env.example and docker-compose.yml',
+    (name) => {
+      const read = (file: string, pattern: RegExp) =>
+        pattern.exec(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8'))?.[1];
+      const inEnvExample = read('.env.example', new RegExp(`^${name}=(.+)$`, 'm'));
+      const inCompose = read('docker-compose.yml', new RegExp(`^\\s+${name}: '(.+)'$`, 'm'));
+
+      expect(inEnvExample).toBeDefined();
+      expect(inCompose).toBe(inEnvExample);
     },
   );
 });
