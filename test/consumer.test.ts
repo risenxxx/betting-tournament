@@ -155,6 +155,30 @@ describe('dead-lettering', () => {
     expect(await harness.nextDeadLetter()).toMatchObject({ body, headers: { 'x-first-death-reason': 'rejected' } });
     expect(await bet(db)).toBeUndefined();
   });
+
+  // DECISIONS 30: amounts are decimal strings. A JSON number is not converted, not even one that looks exact.
+  it.each([
+    ['stake', { stake: 10 }, ['stake'], ['winAmount']],
+    ['winAmount', { winAmount: 20.5 }, ['winAmount'], ['stake']],
+    ['stake and winAmount', { stake: 10, winAmount: 20.5 }, ['stake', 'winAmount'], []],
+  ])(
+    'dead-letters a JSON number in %s, names the field and the expected form, and leaves the score alone',
+    async (_, amounts, named, notNamed) => {
+      await deliver('bet.settled', settled());
+      const body = { ...settled({ betId: 'bet-2' }), ...amounts };
+
+      const line = await deliver('bet.settled', body);
+
+      expect(line).toMatchObject({ event: 'bet.settled', betId: 'bet-2', playerId: 'alice', outcome: 'dead_lettered' });
+      for (const field of named) {
+        expect(line?.reason).toContain(`must be a decimal string such as "20.50", not a JSON number\n  → at ${field}`);
+      }
+      for (const field of notNamed) expect(line?.reason).not.toContain(field);
+      expect(await harness.nextDeadLetter()).toMatchObject({ body, headers: { 'x-first-death-reason': 'rejected' } });
+      expect(await bet(db, 'bet-2')).toBeUndefined();
+      expect(await scores(db)).toMatchObject([{ player_id: 'alice', total_usd: '10' }]);
+    },
+  );
 });
 
 describe('infrastructure failures', () => {

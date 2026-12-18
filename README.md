@@ -39,6 +39,9 @@ repeat the last command.
 This starts PostgreSQL and RabbitMQ, applies the migrations, starts the app on port 3000 and publishes a few events. The
 RabbitMQ UI is at http://localhost:15672 (`tournament` / `tournament`).
 
+To publish your own events, send `stake` and `winAmount` as decimal strings: `"winAmount": "20.50"`, not `"winAmount": 20.5`.
+A JSON number is dead-lettered. See [Monetary values](#monetary-values).
+
 ## Example messages
 
 Exchange `bets` (topic). The routing key is the event type.
@@ -50,8 +53,44 @@ Exchange `bets` (topic). The routing key is the event type.
 { "betId": "b1", "rolledBackAt": "2026-12-05T11:00:00Z" }
 ```
 
-**Amounts are decimal strings.** A JSON number such as `"winAmount": 20.5` is dead-lettered, because it may have lost precision
-before it got here.
+### Monetary values
+
+`stake` and `winAmount` must be decimal strings: digits, then optionally a point and more digits. At most 18 digits before the
+point and at most 18 after it. Nothing else is accepted, and nothing is converted.
+
+| Value                                     | Result   | Reason                                                            |
+| ----------------------------------------- | -------- | ----------------------------------------------------------------- |
+| `"10"`                                    | accepted | A whole amount                                                    |
+| `"10.50"`                                 | accepted | The same amount as `"10.5"`: trailing zeros do not matter         |
+| `"0"`                                     | accepted | Zero is valid                                                     |
+| `"123456789012345678.123456789012345678"` | accepted | The largest precision: 18 digits before the point and 18 after it |
+| `10`                                      | rejected | A JSON number, even a whole one                                   |
+| `20.5`                                    | rejected | A JSON number                                                     |
+| `"1e3"`                                   | rejected | An exponent is not a decimal                                      |
+| `"-1"`                                    | rejected | Amounts are not negative                                          |
+| `"010"`                                   | rejected | A leading zero                                                    |
+| `".5"`                                    | rejected | No digit before the point; write `"0.5"`                          |
+| `"1234567890123456789"`                   | rejected | 19 digits before the point                                        |
+| `"0.1234567890123456789"`                 | rejected | 19 digits after the point                                         |
+
+**Why not JSON numbers?** A JavaScript number is a binary float. It cannot hold every decimal exactly: `0.1 + 0.2` is
+`0.30000000000000004`, and whole numbers are exact only up to 2^53. A producer that calculated or serialised an amount as a
+number may have changed it already, and the service cannot see that: the changed value is a valid number too. A string arrives
+as it was written. [DECISIONS.md](DECISIONS.md), entry 30, has the alternatives.
+
+A rejected event goes to the dead-letter queue and changes no score. The `reason` in its log line names the field and what is
+expected:
+
+```text
+✖ must be a decimal string such as "20.50", not a JSON number
+  → at stake
+✖ must be a decimal string such as "20.50", not a JSON number
+  → at winAmount
+```
+
+The rates in `USD_RATES` follow the same rules, and a rate must be greater than 0.
+
+### Outcomes
 
 Every processed event produces one JSON log line with `event`, `betId`, `playerId` and `outcome`:
 

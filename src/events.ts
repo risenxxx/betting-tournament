@@ -9,12 +9,22 @@ const Id = z.string().regex(/^[A-Za-z0-9._:-]{1,64}$/, 'must be 1-64 characters 
 export const PlayerId = Id;
 export const Currency = z.string().regex(/^[A-Z0-9]{3,10}$/, 'must be an upper-case currency code');
 
+const DECIMAL_STRING = 'must be a decimal string such as "20.50"';
+
+/** Says what is expected without repeating the value: a rejected event is not trusted. */
+function notADecimalString(input: unknown): string {
+  if (input === undefined) return `is required and ${DECIMAL_STRING}`;
+  if (typeof input === 'number') return `${DECIMAL_STRING}, not a JSON number`;
+  return DECIMAL_STRING;
+}
+
 /**
  * Money stays a string from the queue to PostgreSQL. Trailing zeros are dropped, so that
  * "10.50" and "10.5" are the same payload when a producer re-serialises an event.
+ * A JSON number is rejected, not converted: it may have lost digits before it got here (DECISIONS 30).
  */
 export const Decimal = z
-  .string()
+  .string({ error: ({ input }) => notADecimalString(input) })
   .regex(/^(0|[1-9]\d{0,17})(\.\d{1,18})?$/, 'must be a non-negative decimal string')
   .transform((value) => (value.includes('.') ? value.replace(/\.?0+$/, '') : value));
 

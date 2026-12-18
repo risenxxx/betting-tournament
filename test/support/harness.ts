@@ -13,6 +13,8 @@ interface LogLine {
   playerId: string | null;
   outcome: string;
   time: number;
+  /** Why a rejected event was dead-lettered. */
+  reason?: string;
   err?: { code?: string; message?: string };
 }
 

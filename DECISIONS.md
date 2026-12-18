@@ -36,7 +36,35 @@ Entry numbers are stable identifiers, because tests refer to them. They are grou
 - **Context:** one accepted bet can be worth 18 digits, but JavaScript clients read JSON numbers exactly only up to 2^53.
 - **Decision:** a decimal string in `top` and `me`: `"points": "21"`. `rank` stays a number.
 - **Alternatives:** a JSON number, which showed 9007199254740993 points as 9007199254740992; both forms side by side.
-- **Consequences:** clients must parse the string. Event amounts are strings for the same reason.
+- **Consequences:** clients must parse the string. Event amounts are strings too, see entry 30: a number is exact only up to
+  2^53, and precision that was lost before the service cannot be detected in it.
+- **Source:** engineer.
+
+### 30. Are event amounts strings or JSON numbers?
+
+- **Context:** the assignment names `stake` and `winAmount` but not their JSON types. A producer may well send
+  `"stake": 10, "winAmount": 20.5`. A JavaScript number cannot hold every decimal exactly: fractions such as 0.1 have no exact
+  binary form, and whole numbers are exact only up to 2^53. Amounts may have 18 digits on each side of the point.
+- **Decision:** decimal strings only, in events and in `USD_RATES`. A JSON number is dead-lettered and never converted, not
+  even one that would survive the conversion, such as `10`. The log `reason` names the field and the expected form:
+  `must be a decimal string such as "20.50", not a JSON number`, then `at stake`. The quick start and a table in README.md
+  state the format.
+- **Alternatives:**
+  - Accept numbers as `JSON.parse` returns them. `9007199254740993` becomes `9007199254740992`, and only about 17
+    significant digits survive, without any error.
+  - Accept number literals without loss, by reading their source text in a `JSON.parse` reviver (`context.source`, which the
+    Node.js version of this repository has, so no dependency is needed). After normalisation `10`, `10.0` and `"10"` would
+    give the same payload hash. Rejected for three reasons. It protects only the last step: a producer that calculated in
+    floats sends `0.30000000000000004`, and that would be scored as written, while a producer that has to write a string is
+    more likely to use a decimal type. There would be two wire forms to test and to document. And it changes the event
+    contract, which is a decision for a person.
+- **Consequences:** a producer that sends numbers has to change its serialisation, and until then all its events are in the
+  dead-letter queue. They are not lost, and the producer can send them again as strings. The service
+  cannot prove that a string was not calculated in floats either; it only does not add a loss of its own.
+- **What "no floats" means here:** `JSON.parse` does create a JavaScript number for a numeric literal. The schema rejects it
+  by its type, before the transaction. No arithmetic, rounding or comparison is done on it, it is not turned into a decimal
+  string, and it never reaches PostgreSQL. It is still written to the dead-letter queue as the producer sent it, because the
+  broker moves the original bytes. Accepted amounts are strings from the queue to `numeric` (entry 3).
 - **Source:** engineer.
 
 ## Scoring semantics
@@ -328,7 +356,7 @@ person.
 
 | Question                                              | Current choice                                                  | Alternatives                                                                   |
 | ----------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------------------ |
-| Are amounts strings or JSON numbers?                  | Strings only; numbers are dead-lettered                         | Accept numbers and take the risk of lost precision                             |
+| Are amounts strings or JSON numbers?                  | Strings only; numbers are dead-lettered                         | Accept numbers as floats, or read their literals without loss; see entry 30    |
 | Does a rollback count after the tournament has ended? | Yes, always                                                     | Freeze results at the end, or after a grace period, before prizes are paid     |
 | Can a rolled back bet be settled again?               | No: the same payload is a duplicate, a different one a conflict | A version number in the events                                                 |
 | Can the dates change during a tournament?             | No                                                              | Allow a later end, if ignored bets can be sent again                           |
